@@ -1,0 +1,17 @@
+_build/
+*.install
+*.merlin
+.merlin
+
+_opam/
+
+*.sock
+*.torrent
+*.iso
+*.bin
+
+**/.DS_Store
+.vscode/
+.idea/
+*~
+dist/

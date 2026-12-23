@@ -1,0 +1,255 @@
+let empty_list () = List.filter (fun _ -> false) [ Obj.magic () ]
+
+let pct_encode_raw s =
+  let buf = Buffer.create (String.length s * 3) in
+  String.iter
+    (fun c ->
+      match c with
+
+      | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '.' | '~' -> Buffer.add_char buf c
+      | _ -> Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    s;
+  Buffer.contents buf
+
+let parse_compact_v4 blob =
+  let count = String.length blob / 6 in
+  List.init count (fun i ->
+      let off = i * 6 in
+      let port = (Char.code blob.[off + 4] lsl 8) lor Char.code blob.[off + 5] in
+      Printf.sprintf "%d.%d.%d.%d:%d"
+        (Char.code blob.[off]) (Char.code blob.[off + 1]) (Char.code blob.[off + 2]) (Char.code blob.[off + 3]) port)
+
+let parse_compact_v6 blob =
+  let count = String.length blob / 18 in
+  List.init count (fun i ->
+      let off = i * 18 in
+      let g idx = (Char.code blob.[off + (idx * 2)] lsl 8) lor Char.code blob.[off + (idx * 2) + 1] in
+      let port = (Char.code blob.[off + 16] lsl 8) lor Char.code blob.[off + 17] in
+      Printf.sprintf "[%x:%x:%x:%x:%x:%x:%x:%x]:%d" (g 0) (g 1) (g 2) (g 3) (g 4) (g 5) (g 6) (g 7) port)
+
+let extract_peers_from_dict kvs =
+  let v4 =
+    match List.assoc_opt "peers" kvs with
+    | Some (Bencode.Bytes compact) -> parse_compact_v4 compact
+    | Some (Bencode.List items) ->
+        List.filter_map
+          (function
+            | Bencode.Dict p -> (
+                match (List.assoc_opt "ip" p, List.assoc_opt "port" p) with
+                | Some (Bencode.Bytes ip), Some (Bencode.Int port) -> Some (Printf.sprintf "%s:%Ld" ip port)
+                | _ -> None)
+            | _ -> None)
+          items
+    | _ -> empty_list ()
+  in
+  let v6 = match List.assoc_opt "peers6" kvs with Some (Bencode.Bytes c6) -> parse_compact_v6 c6 | _ -> empty_list () in
+  v4 @ v6
+
+let build_http_request ~host ~port ~path ~info_hash_raw ~peer_id ~left =
+  let base_path = if path = "" then "/announce" else path in
+  let sep = if String.contains base_path '?' then "&" else "?" in
+  let query =
+    Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1&numwant=50&event=started"
+      base_path sep (pct_encode_raw info_hash_raw) (pct_encode_raw peer_id) left
+  in
+  Printf.sprintf "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: torrent-ml/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    query host port
+
+let parse_bencode_body body =
+  match Bencode.parse_bounded ~max_depth:8 ~max_bytes:524288 body with
+  | Error e -> Error ("Tracker bencode err: " ^ e)
+  | Ok (Bencode.Dict kvs) -> (
+      match List.assoc_opt "failure reason" kvs with
+      | Some (Bencode.Bytes reason) -> Error ("Tracker rejected: " ^ reason)
+      | _ -> Ok (extract_peers_from_dict kvs))
+  | Ok _ -> Error "Unexpected tracker bencode root"
+
+let parse_http_response resp =
+  let rec find i =
+    if i + 3 >= String.length resp then None
+    else if resp.[i] = '\r' && resp.[i + 1] = '\n' && resp.[i + 2] = '\r' && resp.[i + 3] = '\n' then Some (i + 4)
+    else find (i + 1)
+  in
+  match find 0 with
+  | None -> Error "Malformed HTTP headers"
+  | Some body_off -> parse_bencode_body (String.sub resp body_off (String.length resp - body_off))
+
+let read_http_stream ~clock flow =
+  try
+    Eio.Time.with_timeout_exn clock 4.0 (fun () ->
+        let br = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
+        let status_line = Eio.Buf_read.line br |> String.trim in
+        let rec read_headers content_len =
+          let line = Eio.Buf_read.line br |> String.trim in
+          if line = "" then content_len
+          else
+            let lower = String.lowercase_ascii line in
+            let next_len =
+              if String.starts_with ~prefix:"content-length:" lower then
+                int_of_string_opt (String.sub lower 15 (String.length lower - 15) |> String.trim)
+              else content_len
+            in
+            read_headers next_len
+        in
+        let content_len = read_headers None in
+        if not (String.contains status_line '2') then Error ("HTTP status: " ^ status_line)
+        else
+          let body =
+            match content_len with
+            | Some n when n >= 0 && n <= 524288 -> Eio.Buf_read.take n br
+            | _ -> Eio.Buf_read.take_all br
+          in
+          parse_bencode_body body)
+  with
+  | Eio.Time.Timeout -> Error "[READ] tracker did not send HTTP response in 4s"
+  | exn -> Error ("[READ] " ^ Printexc.to_string exn)
+
+let race_addrs ~clock fn addrs =
+  let errs = ref (empty_list ()) in
+  let tasks =
+    List.mapi
+      (fun idx addr () ->
+        if idx > 0 then Eio.Time.sleep clock (0.15 *. float_of_int idx);
+        match fn addr with
+        | Ok _ as ok -> ok
+        | Error e ->
+            errs := e :: !errs;
+            Eio.Time.sleep clock 5.0;
+            Error e)
+      addrs
+  in
+  match tasks with
+  | [] -> Error "No addresses to dial"
+  | _ -> (
+      match Eio.Fiber.any tasks with
+      | Ok _ as ok -> ok
+
+      | Error e -> Error (String.concat " | " (e :: !errs)))
+
+let announce_http ~net ~clock ~url ~info_hash_raw ~peer_id ~left =
+  let uri = Uri.of_string url in
+  match Uri.host uri with
+  | None -> Error "HTTP tracker missing host"
+  | Some host ->
+      let port = match Uri.port uri with Some p -> p | None -> 80 in
+      let req = build_http_request ~host ~port ~path:(Uri.path uri) ~info_hash_raw ~peer_id ~left in
+      let addrs =
+        try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host)
+        with _ -> empty_list ()
+      in
+      if addrs = empty_list () then Error ("[DNS] failed for " ^ host)
+      else
+        race_addrs ~clock
+          (fun addr ->
+            let label = Fmt.str "%a" Eio.Net.Sockaddr.pp addr in
+            Eio.Switch.run @@ fun sw ->
+            let conn_res =
+              try Ok (Eio.Time.with_timeout_exn clock 3.5 (fun () -> Eio.Net.connect ~sw net addr))
+              with
+              | Eio.Time.Timeout -> Error (Printf.sprintf "[CONNECT %s] timed out (3.5s)" label)
+              | exn -> Error (Printf.sprintf "[CONNECT %s] %s" label (Printexc.to_string exn))
+            in
+            match conn_res with
+            | Error e -> Error e
+            | Ok flow ->
+                Eio.Flow.copy_string req flow;
+                read_http_stream ~clock flow)
+          addrs
+
+let announce_udp ~net ~clock ~url ~info_hash_raw ~peer_id ~left =
+  let uri = Uri.of_string url in
+  match (Uri.host uri, Uri.port uri) with
+  | Some host, Some port ->
+      let addrs =
+        try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host)
+        with _ -> empty_list ()
+      in
+      if addrs = empty_list () then Error ("[UDP DNS] failed for " ^ host)
+      else
+        race_addrs ~clock
+          (function
+            | `Udp (ip, _) as target_addr -> (
+                let label = Fmt.str "%a" Eio.Net.Sockaddr.pp target_addr in
+                try
+                  Eio.Time.with_timeout_exn clock 3.5 (fun () ->
+                      Eio.Switch.run @@ fun sw ->
+                      let family = Eio.Net.Ipaddr.fold ~v4:(fun _ -> `UdpV4) ~v6:(fun _ -> `UdpV6) ip in
+                      let sock = Eio.Net.datagram_socket ~sw net family in
+                      let tx_id = Random.int32 Int32.max_int in
+                      let conn_req = Cstruct.create 16 in
+                      Cstruct.BE.set_uint64 conn_req 0 0x41727101980L;
+                      Cstruct.BE.set_uint32 conn_req 8 0l;
+                      Cstruct.BE.set_uint32 conn_req 12 tx_id;
+                      Eio.Net.send sock ~dst:target_addr [ conn_req ];
+                      let conn_resp = Cstruct.create 64 in
+                      let _sender, len = Eio.Net.recv sock conn_resp in
+                      if len < 16 then Error "Short UDP connect response"
+                      else
+                        let action = Cstruct.BE.get_uint32 conn_resp 0 in
+                        let rx_tx = Cstruct.BE.get_uint32 conn_resp 4 in
+                        let conn_id = Cstruct.BE.get_uint64 conn_resp 8 in
+                        if action <> 0l || rx_tx <> tx_id then Error "UDP connect mismatch"
+                        else begin
+                          let ann_req = Cstruct.create 98 in
+                          Cstruct.BE.set_uint64 ann_req 0 conn_id;
+                          Cstruct.BE.set_uint32 ann_req 8 1l;
+                          let tx2 = Random.int32 Int32.max_int in
+                          Cstruct.BE.set_uint32 ann_req 12 tx2;
+                          Cstruct.blit_from_string info_hash_raw 0 ann_req 16 20;
+                          Cstruct.blit_from_string peer_id 0 ann_req 36 20;
+                          Cstruct.BE.set_uint64 ann_req 56 0L;
+                          Cstruct.BE.set_uint64 ann_req 64 left;
+                          Cstruct.BE.set_uint64 ann_req 72 0L;
+                          Cstruct.BE.set_uint32 ann_req 80 2l;
+                          Cstruct.BE.set_uint32 ann_req 84 0l;
+                          Cstruct.BE.set_uint32 ann_req 88 (Random.int32 Int32.max_int);
+                          Cstruct.BE.set_uint32 ann_req 92 50l;
+                          Cstruct.BE.set_uint16 ann_req 96 60006;
+                          Eio.Net.send sock ~dst:target_addr [ ann_req ];
+                          let ann_resp = Cstruct.create 4096 in
+                          let _sender2, alen = Eio.Net.recv sock ann_resp in
+                          if alen < 20 then Error "Short UDP announce response"
+                          else
+                            let act2 = Cstruct.BE.get_uint32 ann_resp 0 in
+                            let rx2 = Cstruct.BE.get_uint32 ann_resp 4 in
+                            if act2 <> 1l || rx2 <> tx2 then Error "UDP announce mismatch"
+                            else
+                              let blob = Cstruct.to_string ~off:20 ~len:(alen - 20) ann_resp in
+                              Ok (match family with `UdpV4 -> parse_compact_v4 blob | `UdpV6 -> parse_compact_v6 blob)
+                        end)
+                with
+                | Eio.Time.Timeout -> Error (Printf.sprintf "[UDP %s] timed out (3.5s)" label)
+                | exn -> Error (Printf.sprintf "[UDP %s] %s" label (Printexc.to_string exn)))
+            | _ -> Error "Non-UDP address")
+          addrs
+  | _ -> Error "UDP tracker missing host or port"
+
+let parse_tracker_response body =
+  match Bencode.parse_bounded ~max_depth:6 ~max_bytes:1048576 body with
+  | Error e -> Error ("Tracker bencode err: " ^ e)
+  | Ok (Bencode.Dict kvs) -> (
+      match List.assoc_opt "failure reason" kvs with
+      | Some (Bencode.Bytes msg) -> Error ("Tracker failure: " ^ msg)
+      | _ ->
+          let v4 = match List.assoc_opt "peers" kvs with Some (Bencode.Bytes b) -> parse_compact_v4 b | _ -> [] in
+          let v6 = match List.assoc_opt "peers6" kvs with Some (Bencode.Bytes b) -> parse_compact_v6 b | _ -> [] in
+          Ok (v4 @ v6))
+  | Ok _ -> Error "Tracker response not a dictionary"
+
+let announce_https ~url ~info_hash_raw ~peer_id ~left =
+  let sep = if String.contains url '?' then "&" else "?" in
+  let full_url =
+    Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1"
+      url sep (pct_encode_raw info_hash_raw) (pct_encode_raw peer_id) left
+  in
+  try
+    Eio_unix.run_in_systhread (fun () ->
+        let cmd = Printf.sprintf "/usr/bin/curl -fsSL --max-time 6 %s" (Filename.quote full_url) in
+        let ic = Unix.open_process_in cmd in
+        Fun.protect
+          ~finally:(fun () -> ignore (Unix.close_process_in ic))
+          (fun () ->
+            let body = In_channel.input_all ic in
+            if body = "" then Error "Empty HTTPS tracker response"
+            else parse_tracker_response body))
+  with exn -> Error ("HTTPS tracker err: " ^ Printexc.to_string exn)

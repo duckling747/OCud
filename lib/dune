@@ -1,0 +1,4 @@
+(library
+ (name torrent_core)
+ (public_name ocud.core)
+ (libraries eio eio.unix angstrom faraday digestif cstruct unix uri fmt ipaddr))
