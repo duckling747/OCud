@@ -4,6 +4,12 @@ A BitTorrent daemon (`torrentd`) and a Raylib desktop HUD (`torrent-hud`) writte
 
 ---
 
+## Caution
+
+Not tested properly yet. Probably unsafe to use.
+
+---
+
 ## Quick Start & Packaging
 
 ### Build & Run from Source
