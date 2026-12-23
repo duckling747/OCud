@@ -1,7 +1,25 @@
 open Raylib
 open Torrent_core
 
-let socket_path = "/tmp/torrentd.sock"
+let default_socket_path () =
+  let base =
+    match Sys.getenv_opt "XDG_RUNTIME_DIR" with
+    | Some d when d <> "" -> Filename.concat d "ocud"
+    | _ ->
+        let home = Option.value ~default:"/tmp" (Sys.getenv_opt "HOME") in
+        Filename.concat (Filename.concat (Filename.concat home ".local") "state") "ocud"
+  in
+  let rec mkdir_p p =
+    if p <> "" && p <> "/" && not (Sys.file_exists p) then begin
+      mkdir_p (Filename.dirname p);
+      try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+    end
+  in
+  mkdir_p base;
+  (try Unix.chmod base 0o700 with _ -> ());
+  Filename.concat base "torrentd.sock"
+
+let socket_path = default_socket_path ()
 
 (* Official OCaml Brand Palette: Deep Espresso Slate, OCaml Orange (#EC6813), Warm Camel & Sand *)
 let bg_dark = Color.create 18 15 13 255
@@ -32,7 +50,11 @@ let send_and_recv fd cmd : hud_snapshot =
     end
   in
   read_exact hdr 0 8;
-  let payload_len = int_of_string (Bytes.to_string hdr) in
+  let payload_len =
+    match int_of_string_opt (String.trim (Bytes.to_string hdr)) with
+    | Some n when n > 0 && n <= 1_048_576 -> n
+    | _ -> failwith "IPC invalid or oversized frame header"
+  in
   let payload = Bytes.create payload_len in
   read_exact payload 0 payload_len;
   match Ipc.decode_snapshot (Bytes.to_string payload) with
@@ -87,12 +109,12 @@ let wrap_lines max_chars lines =
             let prefix = if off = 0 then chunk else "  " ^ chunk in
             split (off + take) (prefix :: acc)
         in
-        split 0 (List.filter (fun _ -> false) [ Obj.magic () ]))
+        split 0 [])
     lines
 
 let copy_to_clipboard text =
   try
-    let oc = Unix.open_process_out "pbcopy" in
+    let oc = Unix.open_process_args_out "/usr/bin/pbcopy" [| "/usr/bin/pbcopy" |] in
     output_string oc text;
     ignore (Unix.close_process_out oc)
   with _ -> ()
@@ -139,7 +161,7 @@ let () =
     end else begin
       if is_key_pressed Key.Escape then console_open := false;
       let ch = get_char_pressed () |> Uchar.to_int in
-      if ch >= 32 && ch <= 126 then console_buf := !console_buf ^ String.make 1 (Char.chr ch);
+      if ch >= 32 && ch <= 126 && String.length !console_buf < 2048 then console_buf := !console_buf ^ String.make 1 (Char.chr ch);
       if is_key_pressed Key.Backspace && String.length !console_buf > 0 then
         console_buf := String.sub !console_buf 0 (String.length !console_buf - 1);
       if is_key_pressed Key.Enter && String.length !console_buf > 0 then begin
@@ -171,10 +193,13 @@ let () =
     incr frame_cnt;
     let snap =
       if !pending_cmd <> "GET_STATE" || !frame_cnt mod 6 = 0 then begin
-        let fresh = send_and_recv fd !pending_cmd in
+        let cmd = !pending_cmd in
         pending_cmd := "GET_STATE";
-        last_snap := fresh;
-        fresh
+        try
+          let fresh = send_and_recv fd cmd in
+          last_snap := fresh;
+          fresh
+        with _ -> !last_snap
       end else !last_snap
     in
 
@@ -292,7 +317,9 @@ let () =
       match selected_torrent with
       | None -> "PIECE BITFIELD MATRIX"
 
-      | Some t -> Printf.sprintf "PIECE MATRIX [#%d]  (%d..%d of %d | %s...)" t.id !matrix_scroll (min total_mat (!matrix_scroll + max_cells)) t.total_pieces (String.sub t.info_hash_hex 0 12)
+      | Some t ->
+          let short_ih = if String.length t.info_hash_hex >= 12 then String.sub t.info_hash_hex 0 12 else t.info_hash_hex in
+          Printf.sprintf "PIECE MATRIX [#%d]  (%d..%d of %d | %s...)" t.id !matrix_scroll (min total_mat (!matrix_scroll + max_cells)) t.total_pieces short_ih
     in
     draw_panel right_x body_y right_w mat_h matrix_title;
     draw_scrollbar (right_x + right_w) body_y mat_h ~total:total_mat ~visible:max_cells ~offset:!matrix_scroll;

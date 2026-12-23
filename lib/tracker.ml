@@ -1,4 +1,11 @@
-let empty_list () = List.filter (fun _ -> false) [ Obj.magic () ]
+let is_forbidden_tracker ~allow_private host =
+  (not allow_private)
+  && (String.lowercase_ascii host = "localhost" || Security.Blocklist.is_private_or_loopback_ip host)
+
+let sockaddr_ip addr =
+  let s = Fmt.str "%a" Eio.Net.Sockaddr.pp addr in
+  match String.rindex_opt s ':' with Some i -> String.sub s 0 i | None -> s
+
 
 let pct_encode_raw s =
   let buf = Buffer.create (String.length s * 3) in
@@ -40,9 +47,9 @@ let extract_peers_from_dict kvs =
                 | _ -> None)
             | _ -> None)
           items
-    | _ -> empty_list ()
+    | _ -> []
   in
-  let v6 = match List.assoc_opt "peers6" kvs with Some (Bencode.Bytes c6) -> parse_compact_v6 c6 | _ -> empty_list () in
+  let v6 = match List.assoc_opt "peers6" kvs with Some (Bencode.Bytes c6) -> parse_compact_v6 c6 | _ -> [] in
   v4 @ v6
 
 let build_http_request ~host ~port ~path ~info_hash_raw ~peer_id ~left =
@@ -92,7 +99,7 @@ let read_http_stream ~clock flow =
             read_headers next_len
         in
         let content_len = read_headers None in
-        if not (String.contains status_line '2') then Error ("HTTP status: " ^ status_line)
+        if not (String.starts_with ~prefix:"HTTP/1.1 200" status_line || String.starts_with ~prefix:"HTTP/1.0 200" status_line) then Error ("HTTP status: " ^ status_line)
         else
           let body =
             match content_len with
@@ -105,7 +112,7 @@ let read_http_stream ~clock flow =
   | exn -> Error ("[READ] " ^ Printexc.to_string exn)
 
 let race_addrs ~clock fn addrs =
-  let errs = ref (empty_list ()) in
+  let errs = ref ([]) in
   let tasks =
     List.mapi
       (fun idx addr () ->
@@ -126,7 +133,7 @@ let race_addrs ~clock fn addrs =
 
       | Error e -> Error (String.concat " | " (e :: !errs)))
 
-let announce_http ~net ~clock ~url ~info_hash_raw ~peer_id ~left =
+let announce_http ?(allow_private = false) ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
   let uri = Uri.of_string url in
   match Uri.host uri with
   | None -> Error "HTTP tracker missing host"
@@ -135,9 +142,10 @@ let announce_http ~net ~clock ~url ~info_hash_raw ~peer_id ~left =
       let req = build_http_request ~host ~port ~path:(Uri.path uri) ~info_hash_raw ~peer_id ~left in
       let addrs =
         try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host)
-        with _ -> empty_list ()
+        with _ -> []
       in
-      if addrs = empty_list () then Error ("[DNS] failed for " ^ host)
+      let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private (sockaddr_ip a))) addrs in
+      if is_forbidden_tracker ~allow_private host || addrs = [] then Error ("[SSRF/DNS] blocked or failed for " ^ host)
       else
         race_addrs ~clock
           (fun addr ->
@@ -162,9 +170,10 @@ let announce_udp ~net ~clock ~url ~info_hash_raw ~peer_id ~left =
   | Some host, Some port ->
       let addrs =
         try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host)
-        with _ -> empty_list ()
+        with _ -> []
       in
-      if addrs = empty_list () then Error ("[UDP DNS] failed for " ^ host)
+      let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private:false (sockaddr_ip a))) addrs in
+      if is_forbidden_tracker ~allow_private:false host || addrs = [] then Error ("[UDP SSRF/DNS] blocked or failed for " ^ host)
       else
         race_addrs ~clock
           (function
@@ -236,7 +245,16 @@ let parse_tracker_response body =
           Ok (v4 @ v6))
   | Ok _ -> Error "Tracker response not a dictionary"
 
-let announce_https ~url ~info_hash_raw ~peer_id ~left =
+let resolve_v4_v6_ips host =
+  try
+    Unix.getaddrinfo host "" [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+    |> List.filter_map (fun ai ->
+           match ai.Unix.ai_addr with
+           | Unix.ADDR_INET (inet, _) -> Some (Unix.string_of_inet_addr inet)
+           | Unix.ADDR_UNIX _ -> None)
+  with _ -> []
+
+let announce_https ?(allow_private = false) ~url ~info_hash_raw ~peer_id ~left () =
   let sep = if String.contains url '?' then "&" else "?" in
   let full_url =
     Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1"
@@ -244,12 +262,19 @@ let announce_https ~url ~info_hash_raw ~peer_id ~left =
   in
   try
     Eio_unix.run_in_systhread (fun () ->
-        let cmd = Printf.sprintf "/usr/bin/curl -fsSL --max-time 6 %s" (Filename.quote full_url) in
-        let ic = Unix.open_process_in cmd in
-        Fun.protect
-          ~finally:(fun () -> ignore (Unix.close_process_in ic))
-          (fun () ->
-            let body = In_channel.input_all ic in
-            if body = "" then Error "Empty HTTPS tracker response"
-            else parse_tracker_response body))
+        let uri = Uri.of_string full_url in
+        let host = Option.value ~default:"" (Uri.host uri) in
+        let resolved = if host = "" then [] else resolve_v4_v6_ips host in
+        let has_forbidden_ip = List.exists (is_forbidden_tracker ~allow_private) resolved in
+        if Uri.scheme uri <> Some "https" || host = "" || is_forbidden_tracker ~allow_private host || has_forbidden_ip then
+          Error ("SSRF blocked HTTPS tracker: " ^ host)
+        else
+          let args = [| "/usr/bin/curl"; "-fsS"; "--proto"; "=https"; "--max-redirs"; "0"; "--max-time"; "6"; "--"; full_url |] in
+          let ic = Unix.open_process_args_in "/usr/bin/curl" args in
+          Fun.protect
+            ~finally:(fun () -> ignore (Unix.close_process_in ic))
+            (fun () ->
+              let body = In_channel.input_all ic in
+              if body = "" then Error "Empty HTTPS tracker response"
+              else parse_tracker_response body))
   with exn -> Error ("HTTPS tracker err: " ^ Printexc.to_string exn)

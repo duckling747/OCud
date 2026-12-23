@@ -82,10 +82,12 @@ let encode_bitfield (states : Types.piece_state array) =
   Bytes.unsafe_to_string buf
 
 let bitfield_has_piece bf idx =
-  let byte_idx = idx / 8 in
-  let bit_idx = 7 - (idx mod 8) in
-  if byte_idx < 0 || byte_idx >= String.length bf then false
-  else ((Char.code bf.[byte_idx] lsr bit_idx) land 1) = 1
+  if idx < 0 then false
+  else
+    let byte_idx = idx / 8 in
+    let bit_idx = 7 - (idx mod 8) in
+    if byte_idx >= String.length bf then false
+    else ((Char.code bf.[byte_idx] lsr bit_idx) land 1) = 1
 
 let encode_msg = function
   | KeepAlive -> "\x00\x00\x00\x00"
@@ -148,6 +150,11 @@ let encode_msg = function
       Cstruct.BE.set_uint32 cs 13 (Int32.of_int length);
       Cstruct.to_string cs
 
+let get_u32_checked cs off =
+  let v = Cstruct.BE.get_uint32 cs off in
+  if Int32.compare v 0l < 0 || Int32.compare v 134_217_728l > 0 then None
+  else Some (Int32.to_int v)
+
 let decode_msg payload =
   let len = String.length payload in
   if len = 0 then Ok KeepAlive
@@ -159,19 +166,20 @@ let decode_msg payload =
     | 1, 1 -> Ok Unchoke
     | 2, 1 -> Ok Interested
     | 3, 1 -> Ok NotInterested
-    | 4, 5 -> Ok (Have (Int32.to_int (Cstruct.BE.get_uint32 cs 1)))
+    | 4, 5 -> (match get_u32_checked cs 1 with Some i -> Ok (Have i) | None -> Error "Invalid Have index")
     | 5, n when n >= 1 -> Ok (Bitfield (String.sub payload 1 (n - 1)))
-    | 6, 13 ->
-        Ok (Request { index = Int32.to_int (Cstruct.BE.get_uint32 cs 1); begin_off = Int32.to_int (Cstruct.BE.get_uint32 cs 5); length = Int32.to_int (Cstruct.BE.get_uint32 cs 9) })
-    | 7, n when n >= 9 ->
-        Ok (Piece { index = Int32.to_int (Cstruct.BE.get_uint32 cs 1); begin_off = Int32.to_int (Cstruct.BE.get_uint32 cs 5); block = String.sub payload 9 (n - 9) })
+    | 6, 13 -> (match (get_u32_checked cs 1, get_u32_checked cs 5, get_u32_checked cs 9) with Some index, Some begin_off, Some length when length > 0 && length <= 131072 -> Ok (Request { index; begin_off; length }) | _ -> Error "Invalid Request bounds")
+    | 7, n when n >= 9 -> (match (get_u32_checked cs 1, get_u32_checked cs 5) with Some index, Some begin_off -> Ok (Piece { index; begin_off; block = String.sub payload 9 (n - 9) }) | _ -> Error "Invalid Piece header bounds")
     | 20, n when n >= 2 ->
         Ok (Extended { ext_id = Char.code payload.[1]; payload = String.sub payload 2 (n - 2) })
-    | 13, 5 -> Ok (SuggestPiece (Int32.to_int (Cstruct.BE.get_uint32 cs 1)))
+    | 13, 5 -> (match get_u32_checked cs 1 with Some i -> Ok (SuggestPiece i) | None -> Error "Invalid SuggestPiece index")
     | 14, 1 -> Ok HaveAll
     | 15, 1 -> Ok HaveNone
     | 8, 13 ->
-        Ok (Cancel { index = Int32.to_int (Cstruct.BE.get_uint32 cs 1); begin_off = Int32.to_int (Cstruct.BE.get_uint32 cs 5); length = Int32.to_int (Cstruct.BE.get_uint32 cs 9) })
+        (match (get_u32_checked cs 1, get_u32_checked cs 5, get_u32_checked cs 9) with
+        | Some index, Some begin_off, Some length when length > 0 && length <= 131072 ->
+            Ok (Cancel { index; begin_off; length })
+        | _ -> Error "Invalid Cancel bounds")
     | _ -> Error (Printf.sprintf "Unknown/malformed wire msg id=%d len=%d" id len)
 
 let sha1_raw s = Digestif.SHA1.(digest_string s |> to_raw_string)
@@ -268,7 +276,10 @@ let negotiate_outbound ~policy ~info_hash_raw ~peer_id flow =
       | Ok _ as ok -> ok
       | Error _ -> Error "Peer rejected MSE; reconnect needed for plaintext fallback")
 
-let accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br =
+let xor20 a b =
+  String.init 20 (fun i -> Char.chr (Char.code a.[i] lxor Char.code b.[i]))
+
+let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
   try
     let kp = Security.Crypto.generate_dh_keypair () in
     let remote_pub = Eio.Buf_read.take 96 br in
@@ -278,9 +289,20 @@ let accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br =
     | Ok s ->
         let expected_req1 = sha1_raw ("req1" ^ s) in
         let rx_req1 = Eio.Buf_read.take 20 br in
-        let _rx_req2_xor_3 = Eio.Buf_read.take 20 br in
-        if rx_req1 <> expected_req1 then Error "MSE req1 hash mismatch"
+        let rx_req2_xor_3 = Eio.Buf_read.take 20 br in
+        if not (Eqaf.equal rx_req1 expected_req1) then Error "MSE req1 hash mismatch"
         else
+          let req3 = sha1_raw ("req3" ^ s) in
+          let matched_ih =
+            List.find_opt
+              (fun ih ->
+                let expected_xor = xor20 (sha1_raw ("req2" ^ ih)) req3 in
+                Eqaf.equal rx_req2_xor_3 expected_xor)
+              info_hashes
+          in
+          match matched_ih with
+          | None -> Error "InfoHash mismatch"
+          | Some info_hash_raw ->
           let cp = Security.Crypto.derive_ciphers ~role:Responder ~shared_secret:s ~info_hash_raw in
           let enc_hdr = Security.Crypto.decrypt cp (Eio.Buf_read.take 16 br) in
           let cs = Cstruct.of_string enc_hdr in
@@ -300,12 +322,15 @@ let accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br =
           in
           (match parse_handshake ~expected_info_hash:info_hash_raw client_hs with
           | Error e -> Error e
-          | Ok remote_id -> Ok ({ send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4"))
+          | Ok remote_id -> Ok (info_hash_raw, { send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4"))
   with exn -> Error ("Inbound MSE err: " ^ Printexc.to_string exn)
 
-let accept_inbound ~policy ~info_hash_raw ~peer_id flow =
-  let send_raw s = Eio.Flow.copy_string s flow in
-  let br = Eio.Buf_read.of_flow ~max_size:(256 * 1024) flow in
+let accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br =
+  match accept_mse_inbound_multi ~info_hashes:[ info_hash_raw ] ~peer_id ~send_raw br with
+  | Ok (_ih, ch, remote_id, cipher) -> Ok (ch, remote_id, cipher)
+  | Error e -> Error e
+
+let accept_inbound_on_br ~policy ~info_hash_raw ~peer_id ~send_raw br =
   Eio.Buf_read.ensure br 20;
   let first = Eio.Buf_read.peek br in
   let looks_plaintext =
@@ -324,3 +349,35 @@ let accept_inbound ~policy ~info_hash_raw ~peer_id flow =
             send_raw (build_handshake ~info_hash_raw ~peer_id);
             Ok ({ send_raw; br; cipher = None }, remote_id, "TCP/BEP3"))
   else accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br
+
+let accept_inbound_multi ~policy ~info_hashes ~peer_id flow =
+  let send_raw s = Eio.Flow.copy_string s flow in
+  let br = Eio.Buf_read.of_flow ~max_size:(256 * 1024) flow in
+  Eio.Buf_read.ensure br 20;
+  let first = Eio.Buf_read.peek br in
+  let looks_plaintext =
+    Cstruct.length first >= 20
+    && String.equal (Cstruct.to_string (Cstruct.sub first 0 20)) proto_header
+  in
+  if looks_plaintext then
+    match policy with
+    | Security.Require_encrypted -> Error "Rejected plaintext inbound peer under Require_encrypted"
+
+    | Security.Prefer_encrypted | Security.Allow_plaintext ->
+        let rx_hs = Eio.Buf_read.take 68 br in
+        let rec try_plain = function
+          | [] -> Error "InfoHash mismatch"
+          | ih :: rest -> (
+              match parse_handshake ~expected_info_hash:ih rx_hs with
+              | Ok remote_id ->
+                  send_raw (build_handshake ~info_hash_raw:ih ~peer_id);
+                  Ok (ih, { send_raw; br; cipher = None }, remote_id, "TCP/BEP3")
+              | Error _ -> try_plain rest)
+        in
+        try_plain info_hashes
+  else accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br
+
+let accept_inbound ~policy ~info_hash_raw ~peer_id flow =
+  let send_raw s = Eio.Flow.copy_string s flow in
+  let br = Eio.Buf_read.of_flow ~max_size:(256 * 1024) flow in
+  accept_inbound_on_br ~policy ~info_hash_raw ~peer_id ~send_raw br

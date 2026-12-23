@@ -9,11 +9,9 @@ let build_range_request ~host ~port ~path ~start_byte ~end_byte =
     req_path host port start_byte end_byte
 
 let fetch_https_range ~full_url ~start_byte ~end_byte ~byte_length =
-  let cmd =
-    Printf.sprintf "/usr/bin/curl -fsSL --max-time 8 -r %Ld-%Ld %s"
-      start_byte end_byte (Filename.quote full_url)
-  in
-  let ic = Unix.open_process_in cmd in
+  let range_str = Printf.sprintf "%Ld-%Ld" start_byte end_byte in
+  let args = [| "/usr/bin/curl"; "-fsS"; "--proto"; "=https"; "--max-redirs"; "0"; "--max-time"; "8"; "-r"; range_str; "--"; full_url |] in
+  let ic = Unix.open_process_args_in "/usr/bin/curl" args in
   Fun.protect
     ~finally:(fun () -> ignore (Unix.close_process_in ic))
     (fun () ->
@@ -61,7 +59,7 @@ let fetch_piece ?(allow_private = false) ~net ~clock ~base_url ~file_name ~piece
                     if line <> "" then skip_headers ()
                   in
                   skip_headers ();
-                  if not (String.contains status '2') then
+                  if not (String.starts_with ~prefix:"HTTP/1.1 206" status || String.starts_with ~prefix:"HTTP/1.1 200" status || String.starts_with ~prefix:"HTTP/1.0 200" status) then
                     Error ("WebSeed HTTP status: " ^ status)
                   else
                     Ok (Eio.Buf_read.take byte_length br)
@@ -69,7 +67,12 @@ let fetch_piece ?(allow_private = false) ~net ~clock ~base_url ~file_name ~piece
       with
       | Eio.Time.Timeout -> Error ("WebSeed timeout: " ^ host)
       | exn -> Error ("WebSeed err: " ^ Printexc.to_string exn))
-  | Some "https", Some _ -> (
+  | Some "https", Some host -> (
+      let port = match Uri.port uri with Some p -> p | None -> 443 in
+      let addrs = try Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host with _ -> [] in
+      let has_priv = List.exists (fun a -> let s = Format.asprintf "%a" Eio.Net.Sockaddr.pp a in let ip = match String.rindex_opt s ':' with Some i -> String.sub s 0 i | None -> s in is_forbidden_host ~allow_private ip) addrs in
+      if addrs = [] || has_priv then Error ("SSRF block on HTTPS WebSeed host: " ^ host)
+      else
       try Eio_unix.run_in_systhread (fun () -> fetch_https_range ~full_url ~start_byte ~end_byte ~byte_length)
       with exn -> Error ("HTTPS WebSeed err: " ^ Printexc.to_string exn))
   | _ -> Error ("Invalid WebSeed URL: " ^ full_url)

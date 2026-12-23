@@ -33,6 +33,14 @@ val negotiate_outbound :
   (channel * string * string, string) result
 
 
+
+val accept_inbound_multi :
+  policy:Security.encryption_policy ->
+  info_hashes:string list ->
+  peer_id:string ->
+  _ Eio.Flow.two_way ->
+  (string * channel * string * string, string) result
+
 val accept_inbound :
   policy:Security.encryption_policy ->
   info_hash_raw:string ->

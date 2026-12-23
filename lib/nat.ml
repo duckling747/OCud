@@ -86,29 +86,35 @@ let try_natpmp_map ~net ~clock ~gateway_ip ~port =
   | exn -> Error (Printexc.to_string exn)
 
 let extract_upnp_control_url ~base_location ~xml =
-  let open_tag = "<controlURL>" and close_tag = "</controlURL>" in
-  let rec find i =
-    if i >= String.length xml then None
-    else if String.starts_with ~prefix:open_tag (String.sub xml i (String.length xml - i)) then
-      let s = i + String.length open_tag in
-      let rec find_end j =
-        if j >= String.length xml then None
-        else if String.starts_with ~prefix:close_tag (String.sub xml j (String.length xml - j)) then
-          Some (String.trim (String.sub xml s (j - s)))
-        else find_end (j + 1)
-      in
-      find_end s
-    else find (i + 1)
-  in
-  match find 0 with
-  | None -> None
-  | Some ctrl when String.starts_with ~prefix:"http://" ctrl -> Some ctrl
-  | Some ctrl ->
-      let uri = Uri.of_string base_location in
-      let host = Uri.host_with_default ~default:"192.168.1.1" uri in
-      let port = match Uri.port uri with Some p -> p | None -> 80 in
-      let slash = if String.starts_with ~prefix:"/" ctrl then ctrl else "/" ^ ctrl in
-      Some (Printf.sprintf "http://%s:%d%s" host port slash)
+  if String.length xml > 65536 then None
+  else
+    let open_tag = "<controlURL>" and close_tag = "</controlURL>" in
+    let rec find i =
+      if i >= String.length xml then None
+      else if String.starts_with ~prefix:open_tag (String.sub xml i (String.length xml - i)) then
+        let s = i + String.length open_tag in
+        let rec find_end j =
+          if j >= String.length xml then None
+          else if String.starts_with ~prefix:close_tag (String.sub xml j (String.length xml - j)) then
+            Some (String.trim (String.sub xml s (j - s)))
+          else find_end (j + 1)
+        in
+        find_end s
+      else find (i + 1)
+    in
+    let base_uri = Uri.of_string base_location in
+    let base_host = Uri.host_with_default ~default:"192.168.1.1" base_uri in
+    match find 0 with
+    | None -> None
+    | Some ctrl when String.starts_with ~prefix:"http://" ctrl ->
+        let ctrl_uri = Uri.of_string ctrl in
+        (match Uri.host ctrl_uri with
+        | Some h when String.equal h base_host -> Some ctrl
+        | _ -> None)
+    | Some ctrl ->
+        let port = match Uri.port base_uri with Some p -> p | None -> 80 in
+        let slash = if String.starts_with ~prefix:"/" ctrl then ctrl else "/" ^ ctrl in
+        Some (Printf.sprintf "http://%s:%d%s" base_host port slash)
 
 let try_upnp_map ~net ~clock ~internal_ip ~port =
   try

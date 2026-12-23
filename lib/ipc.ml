@@ -7,7 +7,6 @@ type command =
   | Ban_peer of string
   | Load_torrent of string
 
-let empty_list () = List.filter (fun _ -> false) [ Obj.magic () ]
 
 let encode_command = function
   | Get_state -> "GET_STATE"
@@ -128,13 +127,13 @@ let decode_snapshot raw =
   | Error e -> Error ("IPC bencode error: " ^ e)
   | Ok (Bencode.Dict kvs) ->
       let encryption_policy = decode_policy (get_str kvs "enc") in
-      let torrents = match List.assoc_opt "torrents" kvs with Some (Bencode.List xs) -> List.filter_map decode_torrent_item xs | _ -> empty_list () in
+      let torrents = match List.assoc_opt "torrents" kvs with Some (Bencode.List xs) -> List.filter_map decode_torrent_item xs | _ -> [] in
       let selected_id = match get_int kvs "sel_id" with Some id when id >= 0 -> Some id | _ -> None in
       let selected_pieces = match List.assoc_opt "pieces" kvs with Some (Bencode.List xs) -> Array.of_list (List.map decode_piece xs) | _ -> [||] in
       let down_rate_kbps = match get_int kvs "down_x10" with Some d -> float_of_int d /. 10.0 | None -> 0.0 in
       let up_rate_kbps = match get_int kvs "up_x10" with Some u -> float_of_int u /. 10.0 | None -> 0.0 in
-      let peers = match List.assoc_opt "peers" kvs with Some (Bencode.List xs) -> List.filter_map decode_peer_item xs | _ -> empty_list () in
-      let logs = match List.assoc_opt "logs" kvs with Some (Bencode.List xs) -> List.filter_map (function Bencode.Bytes s -> Some s | _ -> None) xs | _ -> empty_list () in
+      let peers = match List.assoc_opt "peers" kvs with Some (Bencode.List xs) -> List.filter_map decode_peer_item xs | _ -> [] in
+      let logs = match List.assoc_opt "logs" kvs with Some (Bencode.List xs) -> List.filter_map (function Bencode.Bytes s -> Some s | _ -> None) xs | _ -> [] in
       let listen_port = match List.assoc_opt "listen_port" kvs with Some (Bencode.Int p) -> Int64.to_int p | _ -> 60006 in
       Ok { Types.encryption_policy; listen_port; torrents; selected_id; selected_pieces; down_rate_kbps; up_rate_kbps; peers; logs }
   | Ok _ -> Error "IPC root must be dictionary"

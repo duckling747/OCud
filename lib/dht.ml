@@ -9,7 +9,6 @@ type krpc_reply =
   | Nodes of node_info list
   | Invalid of string
 
-let empty_list () = List.filter (fun _ -> false) [ Obj.magic () ]
 
 let xor_distance a b =
   let len = min (String.length a) (String.length b) in
@@ -48,10 +47,10 @@ let parse_krpc_reply raw =
           | Some (Bencode.List vals) ->
               let peers =
                 List.concat_map
-                  (function Bencode.Bytes b when String.length b = 6 -> Tracker.parse_compact_v4 b | _ -> empty_list ())
+                  (function Bencode.Bytes b when String.length b = 6 -> Tracker.parse_compact_v4 b | _ -> [])
                   vals
               in
-              if peers <> empty_list () then Peers peers else Invalid "empty values list"
+              if peers <> [] then Peers peers else Invalid "empty values list"
           | _ -> (
               match List.assoc_opt "nodes" r with
               | Some (Bencode.Bytes nblob) -> Nodes (parse_compact_nodes nblob)
@@ -88,7 +87,7 @@ let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ~info_hash_raw ~log 
   let self_id = random_id () in
   let found_peers = Hashtbl.create 64 in
   let queried = Hashtbl.create 128 in
-  let frontier = ref (empty_list ()) in
+  let frontier = ref ([]) in
   Eio.Switch.run @@ fun sw ->
   let sock = Eio.Net.datagram_socket ~sw net `UdpV4 in
   log (Printf.sprintf "DHT bootstrapping across %d root routers..." (List.length bootstrap));
@@ -102,7 +101,7 @@ let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ~info_hash_raw ~log 
       | Invalid _ -> ())
     bootstrap;
   for round = 1 to 3 do
-    if Hashtbl.length found_peers < 30 && !frontier <> empty_list () then begin
+    if Hashtbl.length found_peers < 30 && !frontier <> [] then begin
       let sorted =
         List.sort
           (fun a b -> String.compare (xor_distance a.node_id info_hash_raw) (xor_distance b.node_id info_hash_raw))
@@ -118,8 +117,8 @@ let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ~info_hash_raw ~log 
                  true))
         |> List.filteri (fun i _ -> i < 8)
       in
-      frontier := empty_list ();
-      if batch <> empty_list () then
+      frontier := [];
+      if batch <> [] then
         log (Printf.sprintf "DHT round %d: querying %d closest Kademlia nodes..." round (List.length batch));
       Eio.Fiber.List.iter
         (fun n ->
@@ -130,7 +129,7 @@ let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ~info_hash_raw ~log 
         batch
     end
   done;
-  Hashtbl.fold (fun k () acc -> k :: acc) found_peers (empty_list ())
+  Hashtbl.fold (fun k () acc -> k :: acc) found_peers ([])
 
 let parse_compact_nodes6 raw =
   let len = String.length raw in

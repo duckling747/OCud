@@ -1,20 +1,64 @@
 open Torrent_core
 
-let socket_path = "/tmp/torrentd.sock"
+let default_socket_path () =
+  let base =
+    match Sys.getenv_opt "XDG_RUNTIME_DIR" with
+    | Some d when d <> "" -> Filename.concat d "ocud"
+    | _ ->
+        let home = Option.value ~default:"/tmp" (Sys.getenv_opt "HOME") in
+        Filename.concat (Filename.concat (Filename.concat home ".local") "state") "ocud"
+  in
+  let rec mkdir_p p =
+    if p <> "" && p <> "/" && not (Sys.file_exists p) then begin
+      mkdir_p (Filename.dirname p);
+      try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+    end
+  in
+  mkdir_p base;
+  (try Unix.chmod base 0o700 with _ -> ());
+  Filename.concat base "torrentd.sock"
+
+let socket_path = default_socket_path ()
+
+let active_inbound_total = ref 0
+let active_inbound_by_ip : (string, int) Hashtbl.t = Hashtbl.create 64
+let max_inbound_total = 64
+let max_inbound_per_ip = 2
+
+let extract_ip remote_addr =
+  match String.rindex_opt remote_addr ':' with
+  | Some i -> String.sub remote_addr 0 i
+  | None -> remote_addr
 
 let start_peer_listener ~sw ~env engine port =
   try
     let peer_sock =
       Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:64 (`Tcp (Eio.Net.Ipaddr.V6.any, port))
     in
-    Printf.printf "[torrentd] Dual-stack Peer Wire listener bound on [::]:%d\n%!" port;
+    Printf.printf "[torrentd] Dual-stack Peer Wire listener bound on [::]:%d (max_conn=%d, per_ip=%d)\n%!"
+      port max_inbound_total max_inbound_per_ip;
     Eio.Fiber.fork ~sw (fun () ->
         while true do
           Eio.Net.accept_fork peer_sock ~sw
             ~on_error:(fun _ -> ())
             (fun flow addr ->
               let remote_addr = Format.asprintf "%a" Eio.Net.Sockaddr.pp addr in
-              Engine.handle_inbound_peer ~clock:(Eio.Stdenv.clock env) engine ~remote_addr flow)
+              let ip = extract_ip remote_addr in
+              let ip_cnt = Option.value ~default:0 (Hashtbl.find_opt active_inbound_by_ip ip) in
+              if !active_inbound_total >= max_inbound_total || ip_cnt >= max_inbound_per_ip then
+                Eio.Flow.close flow
+              else begin
+                incr active_inbound_total;
+                Hashtbl.replace active_inbound_by_ip ip (ip_cnt + 1);
+                Fun.protect
+                  ~finally:(fun () ->
+                    decr active_inbound_total;
+                    let cur = Option.value ~default:1 (Hashtbl.find_opt active_inbound_by_ip ip) in
+                    if cur <= 1 then Hashtbl.remove active_inbound_by_ip ip
+                    else Hashtbl.replace active_inbound_by_ip ip (cur - 1))
+                  (fun () ->
+                    Engine.handle_inbound_peer ~clock:(Eio.Stdenv.clock env) engine ~remote_addr flow)
+              end)
         done)
   with exn -> Printf.eprintf "[torrentd] Peer port %d bind note: %s\n%!" port (Printexc.to_string exn)
 
@@ -49,7 +93,9 @@ let handle_client ~sw ~env engine flow _addr =
       | [ "PROXY"; "OFF" ] -> Engine.set_proxy engine None
       | [ "PROXY"; h; p ] -> (try Engine.set_proxy engine (Some { Socks5.host = h; port = int_of_string p; auth = Socks5.No_auth }) with _ -> ())
       | [ "PROXY"; h; p; u; pw ] -> (try Engine.set_proxy engine (Some { Socks5.host = h; port = int_of_string p; auth = Socks5.User_pass { username = u; password = pw } }) with _ -> ())
-      | [ "CREATE"; src; out; trk ] -> Engine.create_torrent_file engine ~source_path:src ~out_torrent:out ~tracker:trk
+      | [ "CREATE"; src; out; trk ] ->
+          let safe_out = Filename.concat "/tmp" (Filename.basename out) in
+          Engine.create_torrent_file engine ~source_path:src ~out_torrent:safe_out ~tracker:trk
       | [ "RSS"; url; pat ] -> Eio.Fiber.fork ~sw (fun () -> Engine.poll_rss_url ~sw ~net:(Eio.Stdenv.net env) ~clock:(Eio.Stdenv.clock env) engine ~rss_url:url ~pattern:pat)
       | "MAGNET" :: rest -> Engine.add_magnet_async ~sw ~net:env#net ~clock:env#clock engine (String.concat " " rest)
       | "LOAD" :: rest ->
@@ -69,7 +115,21 @@ let () =
   (try Unix.unlink socket_path with Unix.Unix_error _ -> ());
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
-  let download_dir = Eio.Path.(env#fs / "/tmp") in
+  let dl_path_str =
+    match Sys.getenv_opt "OCUD_DOWNLOAD_DIR" with
+    | Some d when d <> "" -> d
+    | _ ->
+        let home = Option.value ~default:"/tmp" (Sys.getenv_opt "HOME") in
+        Filename.concat (Filename.concat home "Downloads") "ocud"
+  in
+  (let rec mk p =
+     if p <> "" && p <> "/" && not (Sys.file_exists p) then (
+       mk (Filename.dirname p);
+       try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+   in
+   mk dl_path_str;
+   try Unix.chmod dl_path_str 0o700 with _ -> ());
+  let download_dir = Eio.Path.(env#fs / dl_path_str) in
   let engine = Engine.create ~download_dir in
   Engine.restore_session ~sw ~net:env#net ~clock:env#clock engine;
   Eio.Fiber.fork ~sw (fun () ->

@@ -32,16 +32,21 @@ open Angstrom
 
 let is_digit = function '0' .. '9' -> true | _ -> false
 
+let has_leading_zero s = String.length s > 1 && s.[0] = '0'
+
 let int64_p =
   take_while1 is_digit >>= fun digits ->
-  match Int64.of_string_opt digits with Some v -> return v | None -> fail "integer overflow"
+  if has_leading_zero digits then fail "non-canonical leading zero in integer"
+  else match Int64.of_string_opt digits with Some v -> return v | None -> fail "integer overflow"
 
 let bytes_p max_len =
   take_while1 is_digit <* char ':' >>= fun len_s ->
-  match int_of_string_opt len_s with
+  if has_leading_zero len_s then fail "non-canonical leading zero in byte length"
+  else
+    match int_of_string_opt len_s with
 
-  | Some len when len >= 0 && len <= max_len -> take len >>| fun s -> Bytes s
-  | _ -> fail "invalid or oversized byte string"
+    | Some len when len >= 0 && len <= max_len -> take len >>| fun s -> Bytes s
+    | _ -> fail "invalid or oversized byte string"
 
 let rec value_p depth max_depth max_len =
   if depth > max_depth then fail "bencode max recursion depth exceeded"
@@ -49,8 +54,10 @@ let rec value_p depth max_depth max_len =
     peek_char_fail >>= function
     | 'i' ->
         char 'i'
-        *> (option 1L (char '-' *> return (-1L)) >>= fun sign ->
-            int64_p <* char 'e' >>| fun v -> Int (Int64.mul sign v))
+        *> (option false (char '-' *> return true) >>= fun neg ->
+            int64_p <* char 'e' >>= fun v ->
+            if neg && v = 0L then fail "non-canonical negative zero"
+            else return (Int (if neg then Int64.neg v else v)))
 
     | 'l' -> char 'l' *> many (value_p (depth + 1) max_depth max_len) <* char 'e' >>| fun xs -> List xs
     | 'd' ->

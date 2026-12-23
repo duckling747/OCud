@@ -1,6 +1,6 @@
 let verify_piece ~expected_sha1_raw ~data =
   let actual = Digestif.SHA1.(digest_string data |> to_raw_string) in
-  String.equal actual expected_sha1_raw
+  Eqaf.equal actual expected_sha1_raw
 
 let rec ensure_parent_dirs base_dir rel_path =
   match String.split_on_char '/' rel_path with
@@ -37,21 +37,38 @@ let compute_slices ~files ~file_name ~piece_length ~piece_index ~byte_length =
       else None)
     entries
 
+let has_symlink_component base_dir rel_path =
+  let segs = String.split_on_char '/' rel_path |> List.filter (fun s -> s <> "") in
+  let rec walk cur = function
+    | [] -> false
+    | seg :: rest ->
+        let next = Eio.Path.(cur / seg) in
+        (match Eio.Path.kind ~follow:false next with
+        | `Symbolic_link -> true
+        | `Not_found -> false
+        | _ -> walk next rest)
+  in
+  walk base_dir segs
+
 let write_verified_piece ~download_dir ?files ~file_name ~piece_length ~piece_index ~expected_sha1_raw ~data () =
   if not (verify_piece ~expected_sha1_raw ~data) then
     Error (Printf.sprintf "SHA-1 mismatch on piece #%d" piece_index)
   else
     let slices = compute_slices ~files ~file_name ~piece_length ~piece_index ~byte_length:(String.length data) in
-    List.iter
-      (fun (rel_path, file_off, data_off, len) ->
-        ensure_parent_dirs download_dir rel_path;
-        let target = open_rel_path download_dir rel_path in
-        let file_offset = Optint.Int63.of_int64 file_off in
-        let chunk = String.sub data data_off len in
-        Eio.Path.with_open_out ~create:(`If_missing 0o644) target (fun file ->
-            Eio.File.pwrite_all file ~file_offset [ Cstruct.of_string chunk ]))
-      slices;
-    Ok ()
+    if List.exists (fun (rel_path, _, _, _) -> has_symlink_component download_dir rel_path) slices then
+      Error "Security block: symlink detected in storage target path"
+    else begin
+      List.iter
+        (fun (rel_path, file_off, data_off, len) ->
+          ensure_parent_dirs download_dir rel_path;
+          let target = open_rel_path download_dir rel_path in
+          let file_offset = Optint.Int63.of_int64 file_off in
+          let chunk = String.sub data data_off len in
+          Eio.Path.with_open_out ~create:(`If_missing 0o644) target (fun file ->
+              Eio.File.pwrite_all file ~file_offset [ Cstruct.of_string chunk ]))
+        slices;
+      Ok ()
+    end
 
 let read_piece ~download_dir ?files ~file_name ~piece_length ~piece_index ~byte_length () =
   try

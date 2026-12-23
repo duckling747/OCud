@@ -25,7 +25,6 @@ module Blocklist = struct
     | Ipaddr.V6 v6 -> u128_of_v6 v6
 
   let cmp128 (a : u128) (b : u128) = String.compare a b
-  let min128 a b = if cmp128 a b <= 0 then a else b
   let max128 a b = if cmp128 a b >= 0 then a else b
 
   let add_one (a : u128) : u128 =
@@ -59,17 +58,23 @@ module Blocklist = struct
 
   let parse_cidr_or_ip s =
     let s = String.trim s in
-    match Ipaddr.Prefix.of_string s with
-    | Ok pfx ->
-        let net = Ipaddr.Prefix.network pfx in
-        let bcast = Ipaddr.Prefix.last pfx in
+    match Ipaddr.V4.Prefix.of_string s with
+    | Ok pfx4 ->
+        let net = Ipaddr.V4 (Ipaddr.V4.Prefix.network pfx4) in
+        let bcast = Ipaddr.V4 (Ipaddr.V4.Prefix.broadcast pfx4) in
         Ok { lo = u128_of_ip net; hi = u128_of_ip bcast }
+    | Error _ -> (
+        match Ipaddr.Prefix.of_string s with
+        | Ok pfx ->
+            let net = Ipaddr.Prefix.network pfx in
+            let bcast = Ipaddr.Prefix.last pfx in
+            Ok { lo = u128_of_ip net; hi = u128_of_ip bcast }
     | Error _ -> (
         match Ipaddr.of_string s with
         | Ok ip ->
             let u = u128_of_ip ip in
             Ok { lo = u; hi = u }
-        | Error (`Msg m) -> Error m)
+        | Error (`Msg m) -> Error m))
 
   let parse_rule line =
     let trimmed = String.trim line in
@@ -89,7 +94,8 @@ module Blocklist = struct
           match (Ipaddr.of_string (String.trim a), Ipaddr.of_string (String.trim b)) with
           | Ok ip1, Ok ip2 ->
               let u1 = u128_of_ip ip1 and u2 = u128_of_ip ip2 in
-              Ok { lo = min128 u1 u2; hi = max128 u1 u2 }
+              if cmp128 u1 u2 > 0 then Error ("Inverted IP range: " ^ trimmed)
+              else Ok { lo = u1; hi = u2 }
           | _ -> Error ("Invalid IP range: " ^ trimmed))
       | _ -> parse_cidr_or_ip trimmed
 
@@ -248,33 +254,14 @@ module Big768 = struct
 end
 
 module Rc4 = struct
-  type state = { s : int array; mutable i : int; mutable j : int }
+  type state = { mutable key : Mirage_crypto.ARC4.key }
 
-  let of_secret key =
-    let s = Array.init 256 Fun.id in
-    let klen = String.length key in
-    let j = ref 0 in
-    for i = 0 to 255 do
-      j := (!j + s.(i) + Char.code key.[i mod klen]) land 0xff;
-      let tmp = s.(i) in
-      s.(i) <- s.(!j);
-      s.(!j) <- tmp
-    done;
-    { s; i = 0; j = 0 }
+  let of_secret secret = { key = Mirage_crypto.ARC4.of_secret secret }
 
   let stream st data =
-    let len = String.length data in
-    let out = Bytes.create len in
-    for idx = 0 to len - 1 do
-      st.i <- (st.i + 1) land 0xff;
-      st.j <- (st.j + st.s.(st.i)) land 0xff;
-      let tmp = st.s.(st.i) in
-      st.s.(st.i) <- st.s.(st.j);
-      st.s.(st.j) <- tmp;
-      let k = st.s.((st.s.(st.i) + st.s.(st.j)) land 0xff) in
-      Bytes.set out idx (Char.chr (Char.code data.[idx] lxor k))
-    done;
-    Bytes.unsafe_to_string out
+    let res = Mirage_crypto.ARC4.encrypt ~key:st.key data in
+    st.key <- res.Mirage_crypto.ARC4.key;
+    res.Mirage_crypto.ARC4.message
 end
 
 module Crypto = struct
@@ -325,7 +312,7 @@ module Crypto = struct
       Error "Invalid DH public key length (expected 96 bytes)"
     else
       let y = Big768.of_be_bytes remote_pub_bytes in
-      if Big768.cmp y pe_one <= 0 || Big768.cmp y pe_prime_minus_one >= 0 then
+      if Big768.cmp y pe_one <= 0 || Big768.cmp y pe_prime_minus_one >= 0 || Big768.cmp y pe_prime >= 0 then
         Error "Unsafe DH public key value"
       else
         let s = Big768.pow_mod y kp.priv pe_prime in

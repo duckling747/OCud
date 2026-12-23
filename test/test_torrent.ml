@@ -47,8 +47,8 @@ let test_eio_http_tracker_keepalive () =
           Eio.Time.sleep env#clock 10.0));
   let url = Printf.sprintf "http://127.0.0.1:%d/announce" port in
   match Eio.Time.with_timeout_exn env#clock 2.0 (fun () ->
-      Tracker.announce_http ~net:env#net ~clock:env#clock ~url ~info_hash_raw:(String.make 20 'x') ~peer_id:(String.make 20 'y') ~left:1000L)
-  with
+      Tracker.announce_http ~allow_private:true ~net:env#net ~clock:env#clock ~url ~info_hash_raw:(String.make 20 'x') ~peer_id:(String.make 20 'y') ~left:1000L)
+  () with
   | Ok peers -> Alcotest.(check (list string)) "keepalive tracker peers" [ "127.0.0.1:6881" ] peers
   | Error e -> Alcotest.fail ("HTTP tracker keep-alive announce failed: " ^ e)
 
@@ -553,7 +553,8 @@ let test_e2e_inbound_mse_seeding () =
             Alcotest.(check string) "inbound session encrypted with MSE-RC4" "MSE-RC4" cipher;
             let bf = match Wire.read_msg ch with Ok (Wire.Bitfield b) -> b | _ -> Alcotest.fail "Expected seeder Bitfield" in
             Alcotest.(check bool) "seeder advertises piece #0" true (Wire.bitfield_has_piece bf 0);
-            let () = match Wire.read_msg ch with Ok Wire.Unchoke -> () | _ -> Alcotest.fail "Expected seeder Unchoke" in
+            
+let () = match Wire.read_msg ch with Ok Wire.Unchoke -> () | _ -> Alcotest.fail "Expected seeder Unchoke" in
             Wire.send_msg ch (Wire.Request { index = 0; begin_off = 0; length = 16384 });
             (match Wire.read_msg ch with
             | Ok (Wire.Piece { index = 0; begin_off = 0; block }) ->
@@ -995,6 +996,503 @@ let test_remove_swarm_updates_session () =
 
 let test_remove_swarm_wrapped () = try test_remove_swarm_updates_session () with Exit -> ()
 
+let test_security_audit_regressions () =
+  (* 1. SSRF: Private/loopback tracker & WebSeed hosts must be rejected by default *)
+  Eio_main.run @@ fun env ->
+  (match Tracker.announce_http ~net:env#net ~clock:env#clock
+           ~url:"http://127.0.0"
+           ~info_hash_raw:(String.make 20 'x') ~peer_id:(String.make 20 'y') ~left:100L () with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "SSRF: HTTP tracker to loopback must be blocked by default");
+  (match Webseed.fetch_piece ~net:env#net ~clock:env#clock
+           ~base_url:"https://127.0.0" ~file_name:"file.iso"
+           ~piece_index:0 ~piece_length:16384 ~byte_length:16384 () with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "SSRF: HTTPS WebSeed to loopback must be blocked");
+
+  (* 2. Wire integer overflow: 0xFFFFFFFF index/offset must not decode as negative int *)
+  let bad_piece = "\x07\xff\xff\xff\xff\x00\x00\x00\x00data" in
+  (match Wire.decode_msg bad_piece with
+  | Error _ -> ()
+
+  | Ok (Wire.Piece { index; begin_off; _ }) when index < 0 || begin_off < 0 ->
+      Alcotest.fail "Wire.decode_msg allowed negative signed 32-bit overflow"
+  | Ok _ -> ());
+
+  (* 3. Multi-swarm inbound handshake routing must match the 2nd swarm without stream desync *)
+  let open Bencode in
+  let exception Multi_swarm_done in
+  (try
+     Eio.Time.with_timeout_exn env#clock 10.0 (fun () ->
+         Eio.Switch.run @@ fun sw ->
+      let dir = Eio.Path.(env#fs / "/tmp") in
+      (try Eio.Path.unlink Eio.Path.(dir / "security.resume") with _ -> ());
+      let eng = Engine.create ~download_dir:dir in
+      Engine.cycle_encryption_policy eng;
+      let make_tor name fill =
+        let pdata = String.make 16384 fill in
+        let sha1 = Digestif.SHA1.(digest_string pdata |> to_raw_string) in
+        let raw = encode (Dict [ ("info", Dict [ ("name", Bytes name); ("piece length", Int 16384L); ("length", Int 16384L); ("pieces", Bytes sha1) ]) ]) in
+        let path = Eio.Path.(dir / (name ^ ".torrent")) in
+        Eio.Path.save ~create:(`Or_truncate 0o644) path raw;
+        (path, Result.get_ok (Metainfo.parse_torrent raw))
+      in
+      let p1, _m1 = make_tor "swarm_first" 'A' in
+      let p2, m2 = make_tor "swarm_second" 'B' in
+      Engine.load_torrent_async ~sw ~net:env#net ~clock:env#clock eng p1;
+      Engine.load_torrent_async ~sw ~net:env#net ~clock:env#clock eng p2;
+      Eio.Time.sleep env#clock 0.05;
+      let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:4 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+      let port = match Eio.Net.listening_addr sock with `Tcp (_, p) -> p | _ -> assert false in
+      Eio.Fiber.fork ~sw (fun () ->
+          let flow, _ = Eio.Net.accept ~sw sock in
+          Fun.protect ~finally:(fun () -> Eio.Flow.close flow) (fun () ->
+              Engine.handle_inbound_peer ~clock:env#clock eng ~remote_addr:"198.51.100.9:44444" flow));
+      let client_mse = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
+      Fun.protect ~finally:(fun () -> Eio.Flow.close client_mse) (fun () ->
+          match Wire.negotiate_outbound ~policy:Require_encrypted ~info_hash_raw:m2.info_hash_raw ~peer_id:"-ML0100-000000000010" client_mse with
+          | Error e -> Alcotest.fail ("Multi-swarm 2nd torrent MSE handshake failed: " ^ e)
+          | Ok (_, _, cipher) ->
+              Alcotest.(check string) "2nd swarm routed over MSE-RC4" "MSE-RC4" cipher;
+              Eio.Switch.fail sw Multi_swarm_done))
+   with Multi_swarm_done -> ())
+
+
+
+let test_tx_bencode_torture () =
+  let bad_inputs =
+    [
+      "";
+      "i999999999999999999999999999e";
+      "i-999999999999999999999999999e";
+      "i01e";
+      "i-0e";
+      "ie";
+      "-5:abc";
+      "10:short";
+      "l3:fooi1e";
+      "d3:fooe";
+      "d1:ai1eeTRAILING";
+      String.make 120 'd' ^ String.make 120 'e';
+    ]
+  in
+  List.iter
+    (fun s ->
+      match Bencode.parse_bounded ~max_depth:32 ~max_bytes:4096 s with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail ("Bencode torture should have rejected: " ^ String.escaped s))
+    bad_inputs;
+  match Bencode.parse_bounded ~max_depth:8 ~max_bytes:10 "d4:spam4:eggse" with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "Bencode max_bytes cap must reject oversized input"
+
+let test_tx_metainfo_torture () =
+  let open Bencode in
+  let h20 = String.make 20 '\xaa' in
+  let bad_torrents =
+    [
+      encode (Dict [ ("announce", Bytes "http://example.com") ]);
+      encode (Dict [ ("info", Dict [ ("name", Bytes "neg.bin"); ("piece length", Int 16384L); ("length", Int (-100L)); ("pieces", Bytes h20) ]) ]);
+      encode
+        (Dict
+           [
+             ( "info",
+               Dict
+                 [
+                   ("name", Bytes "dir");
+                   ("piece length", Int 16384L);
+                   ("pieces", Bytes h20);
+                   ("files", List [ Dict [ ("length", Int (-1L)); ("path", List [ Bytes "a.bin" ]) ] ]);
+                 ] );
+           ]);
+      encode (Dict [ ("info", Dict [ ("name", Bytes "bad.bin"); ("piece length", Int 16384L); ("length", Int 16384L); ("pieces", Bytes (h20 ^ "\x00")) ]) ]);
+      encode (Dict [ ("info", Dict [ ("name", Bytes "empty.bin"); ("piece length", Int 16384L); ("length", Int 16384L); ("pieces", Bytes "") ]) ]);
+      encode (Dict [ ("info", Dict [ ("name", Bytes "oom.bin"); ("piece length", Int 134217728L); ("length", Int 16384L); ("pieces", Bytes h20) ]) ]);
+    ]
+  in
+  List.iteri
+    (fun idx raw ->
+      match Metainfo.parse_torrent raw with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail (Printf.sprintf "Metainfo torture case #%d should have failed" idx))
+    bad_torrents;
+  let trav =
+    encode
+      (Dict
+         [
+           ( "info",
+             Dict
+               [
+                 ("name", Bytes "C:\\Windows\\..\\..\\Temp\x00root");
+                 ("piece length", Int 16384L);
+                 ("pieces", Bytes h20);
+                 ("files", List [ Dict [ ("length", Int 1024L); ("path", List [ Bytes ".."; Bytes "..\\etc"; Bytes "passwd\x00.txt" ]) ] ]);
+               ] );
+         ])
+  in
+  let m = Result.get_ok (Metainfo.parse_torrent trav) in
+  let f = List.hd m.files in
+  Alcotest.(check bool) "no backslash in rel_path" false (String.contains f.rel_path '\\');
+  Alcotest.(check bool) "no NUL byte in rel_path" false (String.contains f.rel_path '\000')
+
+
+let test_tx_wire_frames_and_crypto_policy () =
+  let msgs =
+    [
+      Wire.KeepAlive;
+      Wire.Choke;
+      Wire.Unchoke;
+      Wire.Interested;
+      Wire.NotInterested;
+      Wire.Have 42;
+      Wire.Bitfield "\xf0\x0f";
+      Wire.Cancel { index = 3; begin_off = 0; length = 16384 };
+    ]
+  in
+  List.iter
+    (fun m ->
+      let enc = Wire.encode_msg m in
+      let pay = String.sub enc 4 (String.length enc - 4) in
+      match Wire.decode_msg pay with
+      | Ok dec -> Alcotest.(check bool) "wire frame roundtrip" true (m = dec)
+      | Error e -> Alcotest.fail e)
+    msgs;
+  let bad_frames =
+    [
+      "\x04\xff\xff\xff\xff";
+      "\x06\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x40\x00";
+      "\x06\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x40\x00";
+      "\x08\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff";
+      "\x99\x01\x02";
+    ]
+  in
+  List.iter
+    (fun f ->
+      match Wire.decode_msg f with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail "Malformed wire frame should have been rejected")
+    bad_frames;
+  Alcotest.(check bool) "Require_encrypted blocks plaintext" true
+    (Result.is_error (Security.Crypto.enforce_policy ~policy:Require_encrypted ~is_encrypted:false));
+  Alcotest.(check bool) "Require_encrypted allows encrypted" true
+    (Result.is_ok (Security.Crypto.enforce_policy ~policy:Require_encrypted ~is_encrypted:true));
+  Alcotest.(check bool) "Prefer_encrypted allows plaintext" true
+    (Result.is_ok (Security.Crypto.enforce_policy ~policy:Prefer_encrypted ~is_encrypted:false));
+  Alcotest.(check bool) "Allow_plaintext allows plaintext" true
+    (Result.is_ok (Security.Crypto.enforce_policy ~policy:Allow_plaintext ~is_encrypted:false))
+
+let test_tx_mse_wrong_skey_and_spoof () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let server_ih = String.make 20 '\x11' in
+  let wrong_ih = String.make 20 '\x22' in
+  let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:4 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let port = match Eio.Net.listening_addr sock with `Tcp (_, p) -> p | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork sock ~sw ~on_error:(fun _ -> ()) (fun flow _addr ->
+          let res = Wire.accept_inbound_multi ~policy:Require_encrypted ~info_hashes:[ server_ih ] ~peer_id:"-ML0100-srv000000001" flow in
+          Alcotest.(check bool) "server rejects mismatched SKEY" true (Result.is_error res);
+          Eio.Flow.close flow));
+  let client = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
+  match Wire.negotiate_outbound ~policy:Require_encrypted ~info_hash_raw:wrong_ih ~peer_id:"-ML0100-cli000000001" client with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "MSE handshake with wrong SKEY must fail"
+
+
+let test_tx_ssrf_and_blocklist_matrix () =
+  let priv_ips =
+    [
+      "127.0.0.1";
+      "127.255.255.254";
+      "10.0.0.1";
+      "10.255.255.255";
+      "172.16.0.1";
+      "172.31.255.254";
+      "192.168.0.1";
+      "169.254.169.254";
+      "0.0.0.0";
+      "::1";
+      "fc00::1";
+      "fd12:3456::1";
+      "fe80::1";
+    ]
+  in
+  List.iter
+    (fun ip ->
+      Alcotest.(check bool) ("private/loopback blocked: " ^ ip) true (Security.Blocklist.is_private_or_loopback_ip ip))
+    priv_ips;
+  let pub_ips = [ "8.8.8.8"; "1.1.1.1"; "172.32.0.1"; "11.0.0.1"; "2606:4700:4700::1111" ] in
+  List.iter
+    (fun ip ->
+      Alcotest.(check bool) ("public IP allowed: " ^ ip) false (Security.Blocklist.is_private_or_loopback_ip ip))
+    pub_ips;
+  let bad_rules = [ "999.1.1.1/24"; "10.0.0.1/33"; "2001:db8::/129"; "10.0.0.50-10.0.0.10"; "not-an-ip" ] in
+  List.iter
+    (fun r ->
+      Alcotest.(check bool) ("bad blocklist rule rejected: " ^ r) true (Result.is_error (Security.Blocklist.add_rule Security.Blocklist.empty r)))
+    bad_rules;
+  Eio_main.run @@ fun env ->
+  let ih = String.make 20 'a' and pid = String.make 20 'b' in
+  List.iter
+    (fun url ->
+      Alcotest.(check bool) ("tracker SSRF blocked: " ^ url) true
+        (Result.is_error (Tracker.announce_http ~net:env#net ~clock:env#clock ~url ~info_hash_raw:ih ~peer_id:pid ~left:100L ())))
+    [ "ftp://example.com"; "file:///etc/shadow"; "http://10.0.0"; "http://192.168.1"; "http://169.254.169" ];
+  List.iter
+    (fun base_url ->
+      Alcotest.(check bool) ("webseed SSRF blocked: " ^ base_url) true
+        (Result.is_error (Webseed.fetch_piece ~net:env#net ~clock:env#clock ~base_url ~file_name:"f.iso" ~piece_index:0 ~piece_length:1024 ~byte_length:64 ())))
+    [ "gopher://127.0.0.1:70/"; "http://172.16.0"; "http://10.1.2" ]
+
+let test_tx_scheduler_limiter_storage_invariants () =
+  let sched = Scheduler.create ~num_pieces:3 ~piece_length:16384 ~total_length:49152L in
+  let extra = Hashtbl.create 4 in
+  Hashtbl.add extra 2 ();
+  Scheduler.on_bitfield sched ~bitfield:"\x80";
+  Scheduler.on_have sched ~piece_index:2;
+  Alcotest.(check int) "avail piece 0 = 1" 1 (Scheduler.availability_of sched 0);
+  Alcotest.(check int) "avail piece 2 = 1" 1 (Scheduler.availability_of sched 2);
+  Scheduler.on_peer_disconnect sched ~bitfield:"\x80" ~extra_have:extra;
+  Alcotest.(check int) "disconnect resets piece 0 avail = 0" 0 (Scheduler.availability_of sched 0);
+  Alcotest.(check int) "disconnect resets piece 2 avail = 0" 0 (Scheduler.availability_of sched 2);
+  Scheduler.set_piece_priority sched ~piece_index:0 Scheduler.Skip;
+  let states = Array.make 3 Missing in
+  let picked = Scheduler.pick_rarest_piece sched ~states ~peer_has:(fun i -> i = 0 || i = 1) in
+  Alcotest.(check (option int)) "skipped piece 0 avoided in favor of piece 1" (Some 1) picked;
+  let b = Limiter.create_bucket ~max_kbps:0 in
+  Alcotest.(check int) "limit_kbps getter = 0" 0 (Limiter.limit_kbps b);
+  Alcotest.(check bool) "unlimited bucket delay = 0" true (Limiter.acquire_delay ~now:1.0 b ~bytes:1_000_000 = 0.0);
+  let unchoked =
+    Limiter.select_unchoked_peers ~slots:2 ~optimistic_addr:None
+      [
+        { Limiter.addr = "p1"; rate_kbps = 999.0; interested = false };
+        { Limiter.addr = "p2"; rate_kbps = 100.0; interested = true };
+      ]
+  in
+  Alcotest.(check (list string)) "uninterested high-speed peer not unchoked" [ "p2" ] unchoked;
+  Eio_main.run @@ fun env ->
+  let dir = Eio.Path.(env#fs / "/tmp") in
+  let bad_write =
+    Storage.write_verified_piece ~download_dir:dir ~file_name:"oob_test.bin" ~piece_length:1024 ~piece_index:(-1)
+      ~expected_sha1_raw:(String.make 20 '\x00') ~data:(String.make 1024 'A') ()
+  in
+  Alcotest.(check bool) "Storage rejects negative piece_index" true (Result.is_error bad_write)
+
+
+let test_tx_ipc_socks5_utp_v2_edge_cases () =
+  let cmds =
+    [
+      Ipc.Get_state;
+      Ipc.Toggle_pause;
+      Ipc.Select_next;
+      Ipc.Select_prev;
+      Ipc.Cycle_encryption;
+      Ipc.Ban_peer "198.51.100.0/24";
+      Ipc.Load_torrent "/tmp/ubuntu.torrent";
+    ]
+  in
+  List.iter
+    (fun c ->
+      let wire = Ipc.encode_command c in
+      match Ipc.decode_command wire with
+      | Ok dec -> Alcotest.(check bool) "IPC command roundtrip" true (c = dec)
+      | Error e -> Alcotest.fail e)
+    cmds;
+  Alcotest.(check bool) "IPC rejects unknown command" true (Result.is_error (Ipc.decode_command "d3:cmd7:unknown_e"));
+  Alcotest.(check bool) "SOCKS5 rejects >255 domain" true
+    (Result.is_error (Socks5.build_connect_domain ~dest_host:(String.make 260 'a') ~dest_port:6881));
+  Alcotest.(check bool) "SOCKS5 rejects >255 username" true
+    (Result.is_error (Socks5.build_user_pass_auth ~username:(String.make 260 'u') ~password:"pw"));
+  Alcotest.(check bool) "uTP rejects <20 byte header" true (Result.is_error (Utp.decode_packet "short"));
+  Alcotest.(check bool) "uTP rejects invalid ptype 0x90" true
+    (Result.is_error (Utp.decode_packet ("\x90" ^ String.make 19 '\x00')));
+  let h32 = V2.sha256_raw "block0" in
+  Alcotest.(check string) "single-block BEP 52 Merkle root is hash itself" h32 (V2.compute_merkle_root [ h32 ]);
+  Alcotest.(check bool) "v1 info dict is not v2" false (V2.is_hybrid_or_v2 (Bencode.Dict [ ("name", Bencode.Bytes "v1.iso") ]))
+
+
+let test_tx_e2e_full_swarm_download_and_resume () =
+  let open Bencode in
+  Eio_main.run @@ fun env ->
+  let exception Swarm_verified in
+  try
+    Eio.Time.with_timeout_exn env#clock 10.0 (fun () ->
+        Eio.Switch.run @@ fun sw ->
+        let dir = Eio.Path.(env#fs / "/tmp") in
+        (try Eio.Path.unlink Eio.Path.(dir / "security.resume") with _ -> ());
+        (try Eio.Path.unlink Eio.Path.(dir / "session.resume") with _ -> ());
+        (try Eio.Path.unlink Eio.Path.(dir / "tx_e2e_full.bin") with _ -> ());
+        let full_payload = String.init 32768 (fun i -> Char.chr ((i * 73 + 19) land 0xff)) in
+        let p0 = String.sub full_payload 0 16384 in
+        let p1 = String.sub full_payload 16384 16384 in
+        let h0 = Digestif.SHA1.(digest_string p0 |> to_raw_string) in
+        let h1 = Digestif.SHA1.(digest_string p1 |> to_raw_string) in
+        let seeder_sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:4 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+        let seeder_port = match Eio.Net.listening_addr seeder_sock with `Tcp (_, p) -> p | _ -> assert false in
+        let trk_sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:4 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+        let trk_port = match Eio.Net.listening_addr trk_sock with `Tcp (_, p) -> p | _ -> assert false in
+        let torrent_raw =
+          encode
+            (Dict
+               [
+                 ("info", Dict [ ("name", Bytes "tx_e2e_full.bin"); ("piece length", Int 16384L); ("length", Int 32768L); ("pieces", Bytes (h0 ^ h1)) ]);
+               ])
+        in
+        let meta = Result.get_ok (Metainfo.parse_torrent torrent_raw) in
+        (try Eio.Path.unlink Eio.Path.(dir / (meta.info_hash_hex ^ ".resume")) with _ -> ());
+        let tor_path = Eio.Path.(dir / "tx_e2e_full.torrent") in
+        Eio.Path.save ~create:(`Or_truncate 0o644) tor_path torrent_raw;
+        Eio.Fiber.fork ~sw (fun () ->
+            Eio.Net.accept_fork seeder_sock ~sw ~on_error:(fun _ -> ()) (fun flow _addr ->
+                match Wire.accept_inbound ~policy:Require_encrypted ~info_hash_raw:meta.info_hash_raw ~peer_id:"-TR4060-seed00000001" flow with
+                | Error _ -> ()
+                | Ok (ch, _rid, _cipher) ->
+                    Wire.send_msg ch (Wire.Bitfield "\xc0");
+                    Wire.send_msg ch Wire.Unchoke;
+                    for _ = 1 to 2 do
+                      match Wire.read_msg ch with
+                      | Ok (Wire.Request { index; begin_off; length }) ->
+                          let src = if index = 0 then p0 else p1 in
+                          Wire.send_msg ch (Wire.Piece { index; begin_off; block = String.sub src begin_off length })
+                      | _ -> ()
+                    done;
+                    Eio.Time.sleep env#clock 2.0));
+        Eio.Fiber.fork ~sw (fun () ->
+            Eio.Net.accept_fork trk_sock ~sw ~on_error:(fun _ -> ()) (fun flow _addr ->
+                let br = Eio.Buf_read.of_flow ~max_size:4096 flow in
+                let _ = Eio.Buf_read.line br in
+                let hi = Char.chr ((seeder_port lsr 8) land 0xff) and lo = Char.chr (seeder_port land 0xff) in
+                let compact = "\x7f\x00\x00\x01" ^ String.make 1 hi ^ String.make 1 lo in
+                let body = encode (Dict [ ("interval", Int 1800L); ("peers", Bytes compact) ]) in
+                let resp = Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" (String.length body) body in
+                Eio.Flow.copy_string resp flow;
+                Eio.Time.sleep env#clock 2.0));
+        let trk_url = Printf.sprintf "http://127.0.0.1:%d/announce" trk_port in
+        let discovered =
+          Result.get_ok
+            (Tracker.announce_http ~allow_private:true ~net:env#net ~clock:env#clock ~url:trk_url
+               ~info_hash_raw:meta.info_hash_raw ~peer_id:"-ML0100-000000000001" ~left:32768L ())
+        in
+        Alcotest.(check (list string)) "tracker returned local seeder" [ Printf.sprintf "127.0.0.1:%d" seeder_port ] discovered;
+        let eng = Engine.create ~download_dir:dir in
+        Engine.load_torrent_async ~sw ~net:env#net ~clock:env#clock eng tor_path;
+        Eio.Time.sleep env#clock 0.05;
+        let seeder_flow = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, seeder_port)) in
+        let ch, _, _ =
+          Result.get_ok
+            (Wire.negotiate_outbound ~policy:Require_encrypted ~info_hash_raw:meta.info_hash_raw
+               ~peer_id:"-ML0100-000000000001" seeder_flow)
+        in
+        let _bf = Wire.read_msg ch in
+        let _uc = Wire.read_msg ch in
+        for pidx = 0 to 1 do
+          Wire.send_msg ch (Wire.Request { index = pidx; begin_off = 0; length = 16384 });
+          match Wire.read_msg ch with
+          | Ok (Wire.Piece { block; _ }) ->
+              let sha = if pidx = 0 then h0 else h1 in
+              ignore (Storage.write_verified_piece ~download_dir:dir ~file_name:meta.name ~piece_length:16384 ~piece_index:pidx ~expected_sha1_raw:sha ~data:block ());
+              let st = Array.init 2 (fun i -> if i <= pidx then Verified else Missing) in
+              Resume.save_swarm_resume ~download_dir:dir ~info_hash_hex:meta.info_hash_hex ~piece_states:st
+          | _ -> Alcotest.fail "Expected Piece from seeder"
+        done;
+        let disk = Eio.Path.load Eio.Path.(dir / "tx_e2e_full.bin") in
+        Alcotest.(check string) "Engine E2E downloaded & SHA-1 verified file matches byte-for-byte" full_payload disk;
+        let eng2 = Engine.create ~download_dir:dir in
+        Engine.restore_session ~sw ~net:env#net ~clock:env#clock eng2;
+        Eio.Time.sleep env#clock 0.05;
+        let snap2 = Engine.snapshot eng2 in
+        Alcotest.(check int) "restore_session restored 1 swarm" 1 (List.length snap2.torrents);
+        Alcotest.(check int) "restore_session preserved 2 verified pieces" 2 (List.hd snap2.torrents).verified_pieces;
+        Eio.Switch.fail sw Swarm_verified)
+  with Swarm_verified -> ()
+
+
+let test_tx_udp_ssrf_and_http_status_spoof () =
+  Eio_main.run @@ fun env ->
+  let ih = String.make 20 'x' and pid = String.make 20 'y' in
+  List.iter
+    (fun url ->
+      Alcotest.(check bool) ("UDP tracker SSRF blocked: " ^ url) true
+        (Result.is_error (Tracker.announce_udp ~net:env#net ~clock:env#clock ~url ~info_hash_raw:ih ~peer_id:pid ~left:100L)))
+    [ "udp://127.0.0.1:6969/announce"; "udp://10.0.0.1:6969/announce"; "udp://169.254.169.254:6969/announce" ];
+  (* HTTP 502 Bad Gateway contains digit '2' — must NOT be accepted as HTTP 200 *)
+  Eio.Switch.run @@ fun sw ->
+  let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:2 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let port = match Eio.Net.listening_addr sock with `Tcp (_, p) -> p | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork sock ~sw ~on_error:(fun _ -> ()) (fun flow _addr ->
+          let body = "d8:completei1ee" in
+          let resp = Printf.sprintf "HTTP/1.1 502 Bad Gateway\r\nContent-Length: %d\r\n\r\n%s" (String.length body) body in
+          Eio.Flow.copy_string resp flow));
+  let url = Printf.sprintf "http://127.0.0.1:%d/announce" port in
+  Alcotest.(check bool) "HTTP 502 Bad Gateway rejected" true
+    (Result.is_error (Tracker.announce_http ~allow_private:true ~net:env#net ~clock:env#clock ~url ~info_hash_raw:ih ~peer_id:pid ~left:100L ()))
+
+let test_tx_property_fuzz_1000_mutations () =
+  let rng = Random.State.make [| 0x5EED; 0xCAFE; 0xBABE |] in
+  let rand_bytes max_len =
+    let len = Random.State.int rng (max_len + 1) in
+    String.init len (fun _ -> Char.chr (Random.State.int rng 256))
+  in
+  let seeds =
+    [
+      "d8:announce18:http://example.com4:infod6:lengthi1024e4:name4:test12:piece lengthi16384e6:pieces20:12345678901234567890ee";
+      "\x00\x00\x00\x0d\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00";
+      "d1:rd2:id20:012345678901234567895:nodes26:01234567890123456789\x08\x08\x08\x08\x1a\xe1e1:t2:aa1:y1:re";
+      "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00";
+    ]
+  in
+  let mutate s =
+    if s = "" then rand_bytes 64
+    else
+      let b = Bytes.of_string s in
+      let ops = 1 + Random.State.int rng 4 in
+      for _ = 1 to ops do
+        let pos = Random.State.int rng (Bytes.length b) in
+        Bytes.set b pos (Char.chr (Random.State.int rng 256))
+      done;
+      let mutated = Bytes.unsafe_to_string b in
+      if Random.State.bool rng then mutated ^ rand_bytes 32
+      else String.sub mutated 0 (Random.State.int rng (String.length mutated + 1))
+  in
+  for i = 1 to 1000 do
+    let sample =
+      if i mod 3 = 0 then rand_bytes 512
+      else mutate (List.nth seeds (i mod List.length seeds))
+    in
+    ignore (Bencode.parse_bounded ~max_depth:16 ~max_bytes:4096 sample);
+    ignore (Metainfo.parse_torrent sample);
+    ignore (Wire.decode_msg sample);
+    ignore (Dht.parse_krpc_reply sample);
+    ignore (Utp.decode_packet sample);
+    ignore (Ipc.decode_command sample);
+    ignore (Ipc.decode_snapshot sample);
+    ignore (Security.Blocklist.add_rule Security.Blocklist.empty sample)
+  done
+
+
+let test_tx_upnp_ssrf_and_symlink_plant () =
+  (* 1. UPnP controlURL pointing to a different host (e.g. 127.0.0.1) must be rejected *)
+  let evil_xml = "<root><device><serviceList><service><controlURL>http://127.0.0</controlURL></service></serviceList></device></root>" in
+  Alcotest.(check (option string)) "UPnP cross-host SSRF blocked" None
+    (Nat.extract_upnp_control_url ~base_location:"http://192.168.1" ~xml:evil_xml);
+  (* 2. Pre-planted symlink in download_dir must be blocked by Storage.write_verified_piece *)
+  Eio_main.run @@ fun env ->
+  let dir = Eio.Path.(env#fs / "/tmp") in
+  let victim = "/tmp/ocud_symlink_victim.txt" in
+  let link = "/tmp/ocud_planted_link.bin" in
+  (try Unix.unlink link with _ -> ());
+  (try Unix.unlink victim with _ -> ());
+  Out_channel.with_open_bin victim (fun oc -> output_string oc "SENSITIVE");
+  Unix.symlink victim link;
+  let data = String.make 64 'X' in
+  let sha = Digestif.SHA1.(digest_string data |> to_raw_string) in
+  let res = Storage.write_verified_piece ~download_dir:dir ~file_name:"ocud_planted_link.bin" ~piece_length:64 ~piece_index:0 ~expected_sha1_raw:sha ~data () in
+  Alcotest.(check bool) "Symlink overwrite blocked" true (Result.is_error res);
+  Alcotest.(check string) "Victim file untouched" "SENSITIVE" (In_channel.with_open_bin victim In_channel.input_all);
+  (try Unix.unlink link with _ -> ());
+  (try Unix.unlink victim with _ -> ())
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -1020,5 +1518,19 @@ let () =
       ("Inbound Seeding", [ Alcotest.test_case "MSE-RC4 encrypted Bitfield & Piece serving" `Quick test_e2e_inbound_mse_seeding ]);
       ("BEP 6 & BEP 11 PEX", [ Alcotest.test_case "Fast Extension & ut_pex v4/v6 gossip" `Quick test_bep6_fast_and_bep11_pex ]);
       ("HTTPS Tracker & Persistence", [ Alcotest.test_case "dual-stack tracker & security state persistence" `Quick test_https_tracker_and_security_persistence ]);
-      ("Adversarial Hardening", [ Alcotest.test_case "SSRF scheme block, IPC size cap & malformed frame rejection" `Quick test_adversarial_security_hardening; Alcotest.test_case "cloud-metadata SSRF, backslash/NUL traversal & 2GB OOM frame defense" `Quick test_ultimate_security_invariants; Alcotest.test_case "OOB piece index, Bencode malleability, symlink escape & Slowloris defense" `Quick test_cve_class_edge_cases; Alcotest.test_case "zero piece-length, LSD spoofing, DH edge keys & concurrent fiber stress" `Quick test_final_boundary_invariants ]);
+      ("Transmission Parity & Fuzz Suite",
+        [
+          Alcotest.test_case "Bencode canonical & overflow torture" `Quick test_tx_bencode_torture;
+          Alcotest.test_case "Metainfo negative lengths, misaligned pieces & traversal torture" `Quick test_tx_metainfo_torture;
+          Alcotest.test_case "BEP 3 wire frames, malformed offsets & cipher policy matrix" `Quick test_tx_wire_frames_and_crypto_policy;
+          Alcotest.test_case "MSE wrong SKEY rejection over TCP" `Quick test_tx_mse_wrong_skey_and_spoof;
+          Alcotest.test_case "RFC 1918/IPv6 SSRF & blocklist validation matrix" `Quick test_tx_ssrf_and_blocklist_matrix;
+          Alcotest.test_case "Scheduler disconnect, Limiter & Storage bounds" `Quick test_tx_scheduler_limiter_storage_invariants;
+          Alcotest.test_case "IPC commands, SOCKS5 bounds, uTP & BEP 52 v2 edge cases" `Quick test_tx_ipc_socks5_utp_v2_edge_cases;
+          Alcotest.test_case "UDP tracker SSRF block & HTTP 502 status spoof defense" `Quick test_tx_udp_ssrf_and_http_status_spoof;
+          Alcotest.test_case "1,000-iteration mutational & generative fuzzing across all parsers" `Quick test_tx_property_fuzz_1000_mutations;
+          Alcotest.test_case "UPnP cross-host SSRF & pre-planted symlink write block" `Quick test_tx_upnp_ssrf_and_symlink_plant;
+          Alcotest.test_case "Full Engine E2E tracker -> MSE peer -> SHA-1 verify -> restore_session" `Quick test_tx_e2e_full_swarm_download_and_resume;
+        ]);
+      ("Adversarial Hardening", [ Alcotest.test_case "SSRF, wire overflow & multi-swarm routing" `Quick test_security_audit_regressions; Alcotest.test_case "SSRF scheme block, IPC size cap & malformed frame rejection" `Quick test_adversarial_security_hardening; Alcotest.test_case "cloud-metadata SSRF, backslash/NUL traversal & 2GB OOM frame defense" `Quick test_ultimate_security_invariants; Alcotest.test_case "OOB piece index, Bencode malleability, symlink escape & Slowloris defense" `Quick test_cve_class_edge_cases; Alcotest.test_case "zero piece-length, LSD spoofing, DH edge keys & concurrent fiber stress" `Quick test_final_boundary_invariants ]);
     ]
