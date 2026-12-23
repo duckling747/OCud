@@ -26,3 +26,11 @@ type ledbat_state = {
 
 val create_ledbat : ?initial_cwnd:int -> ?max_cwnd:int -> unit -> ledbat_state
 val on_ack_delay : ledbat_state -> rtt_delay_us:int32 -> bytes_acked:int -> int
+
+val connect :
+  sw:Eio.Switch.t ->
+  net:_ Eio.Net.t ->
+  clock:_ Eio.Time.clock ->
+  host:string ->
+  port:int ->
+  (Eio.Flow.two_way_ty Eio.Resource.t, string) result

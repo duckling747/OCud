@@ -90,6 +90,24 @@ let handle_client ~sw ~env engine flow _addr =
           | _ -> ())
       | [ "SEQ"; "ON" ] -> Engine.set_sequential engine true
       | [ "SEQ"; "OFF" ] -> Engine.set_sequential engine false
+      | "DIR" :: rest ->
+          let raw_dir = String.trim (String.concat " " rest) in
+          if raw_dir <> "" then begin
+            let expanded =
+              if String.starts_with ~prefix:"~/" raw_dir then
+                Filename.concat (Option.value ~default:"/tmp" (Sys.getenv_opt "HOME"))
+                  (String.sub raw_dir 2 (String.length raw_dir - 2))
+              else raw_dir
+            in
+            let rec mk p =
+              if p <> "" && p <> "/" && not (Sys.file_exists p) then (
+                mk (Filename.dirname p);
+                try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+            in
+            mk expanded;
+            (try Unix.chmod expanded 0o700 with _ -> ());
+            Engine.set_download_dir engine Eio.Path.(env#fs / expanded) expanded
+          end
       | [ "PROXY"; "OFF" ] -> Engine.set_proxy engine None
       | [ "PROXY"; h; p ] -> (try Engine.set_proxy engine (Some { Socks5.host = h; port = int_of_string p; auth = Socks5.No_auth }) with _ -> ())
       | [ "PROXY"; h; p; u; pw ] -> (try Engine.set_proxy engine (Some { Socks5.host = h; port = int_of_string p; auth = Socks5.User_pass { username = u; password = pw } }) with _ -> ())
@@ -115,12 +133,24 @@ let () =
   (try Unix.unlink socket_path with Unix.Unix_error _ -> ());
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
+  let cli_dir =
+    let rec find_arg i =
+      if i + 1 < Array.length Sys.argv then
+        if Sys.argv.(i) = "--dir" || Sys.argv.(i) = "-d" then Some Sys.argv.(i + 1)
+        else find_arg (i + 1)
+      else None
+    in
+    find_arg 1
+  in
   let dl_path_str =
-    match Sys.getenv_opt "OCUD_DOWNLOAD_DIR" with
+    match cli_dir with
     | Some d when d <> "" -> d
-    | _ ->
-        let home = Option.value ~default:"/tmp" (Sys.getenv_opt "HOME") in
-        Filename.concat (Filename.concat home "Downloads") "ocud"
+    | _ -> (
+        match Sys.getenv_opt "OCUD_DOWNLOAD_DIR" with
+        | Some d when d <> "" -> d
+        | _ ->
+            let home = Option.value ~default:"/tmp" (Sys.getenv_opt "HOME") in
+            Filename.concat (Filename.concat home "Downloads") "ocud")
   in
   (let rec mk p =
      if p <> "" && p <> "/" && not (Sys.file_exists p) then (
@@ -154,7 +184,7 @@ let () =
   let addr = `Unix socket_path in
   let listening_socket = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:16 addr in
   (try Unix.chmod socket_path 0o600 with _ -> ());
-  Printf.printf "[torrentd] IPC listening on %s (mode 0600)\n%!" socket_path;
+  Printf.printf "[torrentd] Download dir: %s (mode 0700)\n[torrentd] IPC listening on %s (mode 0600)\n%!" dl_path_str socket_path;
 
   Eio.Fiber.fork ~sw (fun () ->
       let clock = Eio.Stdenv.clock env in

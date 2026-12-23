@@ -26,5 +26,6 @@ module Crypto : sig
   val derive_ciphers : role:role -> shared_secret:string -> info_hash_raw:string -> cipher_pair
   val encrypt : cipher_pair -> string -> string
   val decrypt : cipher_pair -> string -> string
+  val peek_decrypt_keystream8 : cipher_pair -> string
   val enforce_policy : policy:encryption_policy -> is_encrypted:bool -> (unit, string) result
 end

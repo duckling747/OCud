@@ -47,7 +47,10 @@ let parse_krpc_reply raw =
           | Some (Bencode.List vals) ->
               let peers =
                 List.concat_map
-                  (function Bencode.Bytes b when String.length b = 6 -> Tracker.parse_compact_v4 b | _ -> [])
+                  (function
+                    | Bencode.Bytes b when String.length b = 6 -> Tracker.parse_compact_v4 b
+                    | Bencode.Bytes b when String.length b = 18 -> Tracker.parse_compact_v6 b
+                    | _ -> [])
                   vals
               in
               if peers <> [] then Peers peers else Invalid "empty values list"
@@ -68,19 +71,22 @@ let default_bootstrap =
 
 let random_id () = String.init 20 (fun _ -> Char.chr (Random.int 256))
 
-let query_udp_node ~net ~clock ~sock ~self_id ~info_hash (host, port) =
+let query_udp_node ~net ~clock ~self_id ~info_hash (host, port) =
   try
     Eio.Time.with_timeout_exn clock 2.0 (fun () ->
-        let addrs = Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host in
-        match List.find_opt (function `Udp (ip, _) -> Eio.Net.Ipaddr.fold ~v4:(fun _ -> true) ~v6:(fun _ -> false) ip | _ -> false) addrs with
-        | Some (`Udp _ as dst) ->
+              Eio.Switch.run @@ fun sw ->
+              let addrs = Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host in
+        match List.find_opt (function `Udp _ -> true | _ -> false) addrs with
+        | Some (`Udp (ip, _) as dst) ->
+            let family = Eio.Net.Ipaddr.fold ~v4:(fun _ -> `UdpV4) ~v6:(fun _ -> `UdpV6) ip in
+            let sock = Eio.Net.datagram_socket ~sw net family in
             let tx_id = String.init 2 (fun _ -> Char.chr (Random.int 256)) in
             let pkt = build_get_peers_query ~tx_id ~node_id:self_id ~info_hash in
             Eio.Net.send sock ~dst [ Cstruct.of_string pkt ];
             let buf = Cstruct.create 4096 in
             let _sender, len = Eio.Net.recv sock buf in
             parse_krpc_reply (Cstruct.to_string ~off:0 ~len buf)
-        | _ -> Invalid ("No IPv4 UDP addr for " ^ host))
+        | _ -> Invalid ("No UDP addr for " ^ host))
   with _ -> Invalid ("UDP timeout: " ^ host)
 
 let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ~info_hash_raw ~log () =
@@ -88,19 +94,17 @@ let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ~info_hash_raw ~log 
   let found_peers = Hashtbl.create 64 in
   let queried = Hashtbl.create 128 in
   let frontier = ref ([]) in
-  Eio.Switch.run @@ fun sw ->
-  let sock = Eio.Net.datagram_socket ~sw net `UdpV4 in
   log (Printf.sprintf "DHT bootstrapping across %d root routers..." (List.length bootstrap));
   Eio.Fiber.List.iter
     (fun (host, port) ->
-      match query_udp_node ~net ~clock ~sock ~self_id ~info_hash:info_hash_raw (host, port) with
+      match query_udp_node ~net ~clock ~self_id ~info_hash:info_hash_raw (host, port) with
       | Peers ps -> List.iter (fun p -> Hashtbl.replace found_peers p ()) ps
       | Nodes ns ->
           log (Printf.sprintf "DHT router %s:%d returned %d routing nodes" host port (List.length ns));
           frontier := ns @ !frontier
       | Invalid _ -> ())
     bootstrap;
-  for round = 1 to 3 do
+  for round = 1 to 6 do
     if Hashtbl.length found_peers < 30 && !frontier <> [] then begin
       let sorted =
         List.sort
@@ -115,14 +119,14 @@ let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ~info_hash_raw ~log 
                else (
                  Hashtbl.add queried k ();
                  true))
-        |> List.filteri (fun i _ -> i < 8)
+        |> List.filteri (fun i _ -> i < 12)
       in
       frontier := [];
       if batch <> [] then
         log (Printf.sprintf "DHT round %d: querying %d closest Kademlia nodes..." round (List.length batch));
       Eio.Fiber.List.iter
         (fun n ->
-          match query_udp_node ~net ~clock ~sock ~self_id ~info_hash:info_hash_raw (n.ip, n.port) with
+          match query_udp_node ~net ~clock ~self_id ~info_hash:info_hash_raw (n.ip, n.port) with
           | Peers ps -> List.iter (fun p -> Hashtbl.replace found_peers p ()) ps
           | Nodes ns -> frontier := ns @ !frontier
           | Invalid _ -> ())

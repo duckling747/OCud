@@ -114,10 +114,31 @@ let wrap_lines max_chars lines =
 
 let copy_to_clipboard text =
   try
-    let oc = Unix.open_process_args_out "/usr/bin/pbcopy" [| "/usr/bin/pbcopy" |] in
-    output_string oc text;
-    ignore (Unix.close_process_out oc)
-  with _ -> ()
+    set_clipboard_text text
+  with _ -> (
+    try
+      let oc = Unix.open_process_args_out "/usr/bin/pbcopy" [| "/usr/bin/pbcopy" |] in
+      output_string oc text;
+      ignore (Unix.close_process_out oc)
+    with _ -> ())
+
+let paste_from_clipboard () =
+  let raw =
+    match (try get_clipboard_text () with _ -> None) with
+    | Some s when s <> "" -> s
+    | _ -> (
+      try
+        let ic = Unix.open_process_args_in "/usr/bin/pbpaste" [| "/usr/bin/pbpaste" |] in
+        Fun.protect ~finally:(fun () -> ignore (Unix.close_process_in ic)) (fun () -> In_channel.input_all ic)
+      with _ -> "")
+  in
+  let clean =
+    String.to_seq raw
+    |> Seq.filter (fun c -> let code = Char.code c in code >= 32 && code <= 126)
+    |> String.of_seq
+    |> String.trim
+  in
+  if String.length clean > 4096 then String.sub clean 0 4096 else clean
 
 let () =
   let fd =
@@ -152,6 +173,8 @@ let () =
         ignore (get_char_pressed ())
       end else if is_key_pressed Key.Space then
         pending_cmd := "PAUSE"
+      else if is_key_pressed Key.X || is_key_pressed Key.Delete || is_key_pressed Key.Backspace then
+        pending_cmd := "REMOVE"
       else if is_key_pressed Key.Down then
         pending_cmd := "NEXT"
       else if is_key_pressed Key.Up then
@@ -160,14 +183,25 @@ let () =
         pending_cmd := "ENC_CYCLE"
     end else begin
       if is_key_pressed Key.Escape then console_open := false;
+      let mod_down =
+        is_key_down Key.Left_super || is_key_down Key.Right_super
+        || is_key_down Key.Left_control || is_key_down Key.Right_control
+      in
+      if mod_down && is_key_pressed Key.V then begin
+        let clip = paste_from_clipboard () in
+        let next = !console_buf ^ clip in
+        console_buf := (if String.length next > 4096 then String.sub next 0 4096 else next)
+      end;
       let ch = get_char_pressed () |> Uchar.to_int in
-      if ch >= 32 && ch <= 126 && String.length !console_buf < 2048 then console_buf := !console_buf ^ String.make 1 (Char.chr ch);
-      if is_key_pressed Key.Backspace && String.length !console_buf > 0 then
+      if (not mod_down) && ch >= 32 && ch <= 126 && String.length !console_buf < 4096 then
+        console_buf := !console_buf ^ String.make 1 (Char.chr ch);
+      if (is_key_pressed Key.Backspace || is_key_pressed_repeat Key.Backspace) && String.length !console_buf > 0 then
         console_buf := String.sub !console_buf 0 (String.length !console_buf - 1);
       if is_key_pressed Key.Enter && String.length !console_buf > 0 then begin
         let raw = String.trim !console_buf in
         (match String.split_on_char ' ' raw with
         | [ "pause" ] -> pending_cmd := "PAUSE"
+
         | [ "remove" ] | [ "rm" ] -> pending_cmd := "REMOVE"
         | [ "port"; p ] -> pending_cmd := "PORT " ^ p
         | [ "ban"; ip ] -> pending_cmd := "BAN " ^ ip
@@ -182,8 +216,11 @@ let () =
         | [ "create"; src; out; trk ] -> pending_cmd := Printf.sprintf "CREATE %s %s %s" src out trk
         | [ "rss"; url; pat ] -> pending_cmd := Printf.sprintf "RSS %s %s" url pat
         | [ "limit"; d; u ] -> pending_cmd := Printf.sprintf "LIMIT %s %s" d u
+
+        | ("dir" | "cd") :: rest -> pending_cmd := "DIR " ^ String.concat " " rest
         | "load" :: rest -> pending_cmd := "LOAD " ^ String.concat " " rest
         | "magnet" :: rest -> pending_cmd := "MAGNET " ^ String.concat " " rest
+        | _ when String.starts_with ~prefix:"magnet:?" raw -> pending_cmd := "MAGNET " ^ raw
         | _ -> ());
         console_buf := "";
         console_open := false
@@ -375,8 +412,25 @@ let () =
     if !console_open then begin
       draw_rectangle 0 0 sw 86 (Color.create 14 11 9 245);
       draw_line 0 86 sw 86 ocaml_orange;
-      draw_text "COMMAND CONSOLE  ([ESC] close | load <file.torrent>, magnet <uri>, pause, ban <cidr>)" 14 10 12 sand_amber;
-      draw_text ("> " ^ !console_buf ^ "_") 14 38 16 ocaml_orange
+      draw_text "COMMAND CONSOLE  ([Cmd+V] Paste | dir <path>, magnet <uri>, load <file>, pause, ban <cidr>, [ESC] close)" 14 10 12 sand_amber;
+      let paste_rect = Rectangle.create (float_of_int (sw - 115)) 6.0 100.0 22.0 in
+      let mx = float_of_int (get_mouse_x ()) and my = float_of_int (get_mouse_y ()) in
+      let phover = check_collision_point_rec (Vector2.create mx my) paste_rect in
+      draw_rectangle_rec paste_rect (if phover then ocaml_orange else Color.create 35 28 24 255);
+      draw_rectangle_lines_ex paste_rect 1.0 ocaml_orange;
+      draw_text "[PASTE CLIP]" (sw - 107) 11 11 camel_gold;
+      if phover && is_mouse_button_pressed MouseButton.Left then begin
+        let clip = paste_from_clipboard () in
+        let next = !console_buf ^ clip in
+        console_buf := (if String.length next > 4096 then String.sub next 0 4096 else next)
+      end;
+      let max_vis_chars = max 30 ((sw - 40) / 9) in
+      let shown =
+        let blen = String.length !console_buf in
+        if blen <= max_vis_chars then !console_buf
+        else "..." ^ String.sub !console_buf (blen - max_vis_chars + 3) (max_vis_chars - 3)
+      in
+      draw_text ("> " ^ shown ^ "_") 14 38 16 ocaml_orange
     end;
 
     end_drawing ()

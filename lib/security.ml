@@ -340,6 +340,9 @@ module Crypto = struct
 
   let encrypt cp plaintext = Rc4.stream cp.enc_state plaintext
   let decrypt cp ciphertext = Rc4.stream cp.dec_state ciphertext
+  let peek_decrypt_keystream8 cp =
+    let res = Mirage_crypto.ARC4.encrypt ~key:cp.dec_state.Rc4.key (String.make 8 '\x00') in
+    res.Mirage_crypto.ARC4.message
 
   let enforce_policy ~policy ~is_encrypted =
     match (policy, is_encrypted) with

@@ -229,16 +229,21 @@ let try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br =
         Cstruct.BE.set_uint16 enc_hdr 14 (String.length ia);
         let enc_payload = Security.Crypto.encrypt cp (Cstruct.to_string enc_hdr ^ ia) in
         send_raw (req1 ^ req2_xor_3 ^ enc_payload);
-        (* Synchronize on encrypted VC (8 zero bytes) in peer's response stream *)
-        let vc_target = String.make 8 '\x00' in
+        (* Synchronize on ENCRYPT(VC) across up to 512 unencrypted PadB bytes without advancing dec_state *)
+        let expected_vc = Security.Crypto.peek_decrypt_keystream8 cp in
         let rec sync_vc attempts =
           if attempts > 512 then Error "MSE VC sync failed (peer likely plaintext-only)"
-          else
-            let b = Security.Crypto.decrypt cp (Eio.Buf_read.take 1 br) in
-            if b = "\x00" then
-              let rest7 = Security.Crypto.decrypt cp (Eio.Buf_read.take 7 br) in
-              if "\x00" ^ rest7 = vc_target then Ok () else sync_vc (attempts + 8)
-            else sync_vc (attempts + 1)
+          else begin
+            Eio.Buf_read.ensure br 8;
+            let peek8 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 8) in
+            if Eqaf.equal peek8 expected_vc then begin
+              ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take 8 br));
+              Ok ()
+            end else begin
+              ignore (Eio.Buf_read.take 1 br);
+              sync_vc (attempts + 1)
+            end
+          end
         in
         match sync_vc 0 with
         | Error e -> Error e
@@ -286,12 +291,26 @@ let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
     send_raw (Security.Crypto.public_key_bytes kp);
     match Security.Crypto.compute_shared_secret kp ~remote_pub_bytes:remote_pub with
     | Error e -> Error e
-    | Ok s ->
+    | Ok s -> (
         let expected_req1 = sha1_raw ("req1" ^ s) in
-        let rx_req1 = Eio.Buf_read.take 20 br in
-        let rx_req2_xor_3 = Eio.Buf_read.take 20 br in
-        if not (Eqaf.equal rx_req1 expected_req1) then Error "MSE req1 hash mismatch"
-        else
+        let rec sync_req1 attempts =
+          if attempts > 512 then Error "MSE req1 hash mismatch"
+          else begin
+            Eio.Buf_read.ensure br 20;
+            let peek20 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 20) in
+            if Eqaf.equal peek20 expected_req1 then begin
+              ignore (Eio.Buf_read.take 20 br);
+              Ok ()
+            end else begin
+              ignore (Eio.Buf_read.take 1 br);
+              sync_req1 (attempts + 1)
+            end
+          end
+        in
+        match sync_req1 0 with
+        | Error e -> Error e
+        | Ok () ->
+          let rx_req2_xor_3 = Eio.Buf_read.take 20 br in
           let req3 = sha1_raw ("req3" ^ s) in
           let matched_ih =
             List.find_opt
@@ -322,7 +341,7 @@ let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
           in
           (match parse_handshake ~expected_info_hash:info_hash_raw client_hs with
           | Error e -> Error e
-          | Ok remote_id -> Ok (info_hash_raw, { send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4"))
+          | Ok remote_id -> Ok (info_hash_raw, { send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4")))
   with exn -> Error ("Inbound MSE err: " ^ Printexc.to_string exn)
 
 let accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br =

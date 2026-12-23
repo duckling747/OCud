@@ -24,13 +24,14 @@ module Engine : sig
   type t
 
   val create : download_dir:Eio.Fs.dir_ty Eio.Path.t -> t
-  val load_torrent_async : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> Eio.Fs.dir_ty Eio.Path.t -> unit
+  val load_torrent_async : ?allow_private:bool -> sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> Eio.Fs.dir_ty Eio.Path.t -> unit
   val restore_session : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> unit
   val add_magnet_async : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> string -> unit
   val select_next : t -> int -> unit
   val ban_peer : t -> string -> unit
   val set_rate_limits : t -> down_kbps:int -> up_kbps:int -> unit
   val set_listen_port : t -> int -> unit
+  val set_download_dir : t -> Eio.Fs.dir_ty Eio.Path.t -> string -> unit
   val listen_port : t -> int
   val load_blocklist_file : t -> Eio.Fs.dir_ty Eio.Path.t -> unit
   val clear_blocklist : t -> unit
