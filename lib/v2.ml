@@ -71,3 +71,7 @@ let is_hybrid_or_v2 info_dict =
       | Some (Bencode.Int 2L) -> true
       | _ -> Option.is_some (List.assoc_opt "file tree" kvs))
   | _ -> false
+
+let verify_piece_sha256 ~expected_sha256_raw ~data =
+  String.length expected_sha256_raw = 32
+  && Eqaf.equal (sha256_raw data) expected_sha256_raw

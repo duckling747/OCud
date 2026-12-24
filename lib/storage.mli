@@ -20,3 +20,14 @@ val read_piece :
   byte_length:int ->
   unit ->
   (string, string) result
+
+val write_verified_piece_v2 :
+  download_dir:Eio.Fs.dir_ty Eio.Path.t ->
+  ?files:Metainfo.file_entry list ->
+  file_name:string ->
+  piece_length:int ->
+  piece_index:int ->
+  expected_sha256_raw:string ->
+  data:string ->
+  unit ->
+  (unit, string) result

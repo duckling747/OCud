@@ -85,3 +85,10 @@ let read_piece ~download_dir ?files ~file_name ~piece_length ~piece_index ~byte_
       slices;
     Ok (Bytes.unsafe_to_string out)
   with exn -> Error ("Storage read err: " ^ Printexc.to_string exn)
+
+let write_verified_piece_v2 ~download_dir ?(files = []) ~file_name ~piece_length ~piece_index ~expected_sha256_raw ~data () =
+  if not (V2.verify_piece_sha256 ~expected_sha256_raw ~data) then
+    Error (Printf.sprintf "BEP 52 SHA-256 hash mismatch on piece %d (poisoned block rejected)" piece_index)
+  else
+    let dummy_sha1 = Digestif.SHA1.(digest_string data |> to_raw_string) in
+    write_verified_piece ~download_dir ~files ~file_name ~piece_length ~piece_index ~expected_sha1_raw:dummy_sha1 ~data ()

@@ -52,12 +52,13 @@ let extract_peers_from_dict kvs =
   let v6 = match List.assoc_opt "peers6" kvs with Some (Bencode.Bytes c6) -> parse_compact_v6 c6 | _ -> [] in
   v4 @ v6
 
-let build_http_request ~host ~port ~path ~info_hash_raw ~peer_id ~left =
+let build_http_request ?(event = "started") ~host ~port ~path ~info_hash_raw ~peer_id ~left () =
   let base_path = if path = "" then "/announce" else path in
   let sep = if String.contains base_path '?' then "&" else "?" in
+  let ev_part = if event = "" then "" else "&event=" ^ pct_encode_raw event in
   let query =
-    Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1&numwant=50&event=started"
-      base_path sep (pct_encode_raw info_hash_raw) (pct_encode_raw peer_id) left
+    Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1&numwant=50%s"
+      base_path sep (pct_encode_raw info_hash_raw) (pct_encode_raw peer_id) left ev_part
   in
   Printf.sprintf "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: torrent-ml/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     query host port
@@ -133,13 +134,13 @@ let race_addrs ~clock fn addrs =
 
       | Error e -> Error (String.concat " | " (e :: !errs)))
 
-let announce_http ?(allow_private = false) ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
+let announce_http ?(allow_private = false) ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
   let uri = Uri.of_string url in
   match Uri.host uri with
   | None -> Error "HTTP tracker missing host"
   | Some host ->
       let port = match Uri.port uri with Some p -> p | None -> 80 in
-      let req = build_http_request ~host ~port ~path:(Uri.path uri) ~info_hash_raw ~peer_id ~left in
+      let req = build_http_request ~event ~host ~port ~path:(Uri.path uri) ~info_hash_raw ~peer_id ~left () in
       let addrs =
         try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host)
         with _ -> []
@@ -164,7 +165,7 @@ let announce_http ?(allow_private = false) ~net ~clock ~url ~info_hash_raw ~peer
                 read_http_stream ~clock flow)
           addrs
 
-let announce_udp ~net ~clock ~url ~info_hash_raw ~peer_id ~left =
+let announce_udp ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
   let uri = Uri.of_string url in
   match (Uri.host uri, Uri.port uri) with
   | Some host, Some port ->
@@ -209,7 +210,8 @@ let announce_udp ~net ~clock ~url ~info_hash_raw ~peer_id ~left =
                           Cstruct.BE.set_uint64 ann_req 56 0L;
                           Cstruct.BE.set_uint64 ann_req 64 left;
                           Cstruct.BE.set_uint64 ann_req 72 0L;
-                          Cstruct.BE.set_uint32 ann_req 80 2l;
+                          let ev_code = match event with "completed" -> 1l | "stopped" -> 3l | "started" -> 2l | _ -> 0l in
+                          Cstruct.BE.set_uint32 ann_req 80 ev_code;
                           Cstruct.BE.set_uint32 ann_req 84 0l;
                           Cstruct.BE.set_uint32 ann_req 88 (Random.int32 Int32.max_int);
                           Cstruct.BE.set_uint32 ann_req 92 50l;
@@ -254,11 +256,11 @@ let resolve_v4_v6_ips host =
            | Unix.ADDR_UNIX _ -> None)
   with _ -> []
 
-let announce_https ?(allow_private = false) ~url ~info_hash_raw ~peer_id ~left () =
+let announce_https ?(allow_private = false) ?(event = "started") ~url ~info_hash_raw ~peer_id ~left () =
   let sep = if String.contains url '?' then "&" else "?" in
   let full_url =
-    Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1"
-      url sep (pct_encode_raw info_hash_raw) (pct_encode_raw peer_id) left
+    Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1%s"
+      url sep (pct_encode_raw info_hash_raw) (pct_encode_raw peer_id) left (if event = "" then "" else "&event=" ^ pct_encode_raw event)
   in
   try
     Eio_unix.run_in_systhread (fun () ->

@@ -34,3 +34,11 @@ val connect :
   host:string ->
   port:int ->
   (Eio.Flow.two_way_ty Eio.Resource.t, string) result
+
+val accept :
+  sw:Eio.Switch.t ->
+  net:_ Eio.Net.t ->
+  clock:_ Eio.Time.clock ->
+  client_addr:Eio.Net.Sockaddr.datagram ->
+  syn_header:header ->
+  (Eio.Flow.two_way_ty Eio.Resource.t, string) result

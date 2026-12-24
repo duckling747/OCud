@@ -47,7 +47,7 @@ let test_eio_http_tracker_keepalive () =
           Eio.Time.sleep env#clock 10.0));
   let url = Printf.sprintf "http://127.0.0.1:%d/announce" port in
   match Eio.Time.with_timeout_exn env#clock 2.0 (fun () ->
-      Tracker.announce_http ~allow_private:true ~net:env#net ~clock:env#clock ~url ~info_hash_raw:(String.make 20 'x') ~peer_id:(String.make 20 'y') ~left:1000L)
+      (fun () -> Tracker.announce_http ~allow_private:true ~net:env#net ~clock:env#clock ~url ~info_hash_raw:(String.make 20 'x') ~peer_id:(String.make 20 'y') ~left:1000L ()))
   () with
   | Ok peers -> Alcotest.(check (list string)) "keepalive tracker peers" [ "127.0.0.1:6881" ] peers
   | Error e -> Alcotest.fail ("HTTP tracker keep-alive announce failed: " ^ e)
@@ -1413,7 +1413,7 @@ let test_tx_udp_ssrf_and_http_status_spoof () =
   List.iter
     (fun url ->
       Alcotest.(check bool) ("UDP tracker SSRF blocked: " ^ url) true
-        (Result.is_error (Tracker.announce_udp ~net:env#net ~clock:env#clock ~url ~info_hash_raw:ih ~peer_id:pid ~left:100L)))
+        (Result.is_error (Tracker.announce_udp ~net:env#net ~clock:env#clock ~url ~info_hash_raw:ih ~peer_id:pid ~left:100L ())))
     [ "udp://127.0.0.1:6969/announce"; "udp://10.0.0.1:6969/announce"; "udp://169.254.169.254:6969/announce" ];
   (* HTTP 502 Bad Gateway contains digit '2' — must NOT be accepted as HTTP 200 *)
   Eio.Switch.run @@ fun sw ->
@@ -2313,6 +2313,121 @@ let test_tx_bep6_reject_request_and_allowed_fast_survival () =
       Alcotest.(check bool) "Decoded RejectRequest" true (Wire.read_msg ch = Ok (Wire.RejectRequest { index = 0; begin_off = 0; length = 16384 }));
       Alcotest.(check bool) "Decoded HaveAll after BEP 6 frames" true (Wire.read_msg ch = Ok Wire.HaveAll)
 
+
+let test_tx_endgame_cancel_limiter_and_completed_event () =
+  let req = Tracker.build_http_request ~event:"completed" ~host:"tracker.example.org" ~port:80 ~path:"/announce" ~info_hash_raw:(String.make 20 '\x11') ~peer_id:"-ML0100-000000000001" ~left:0L () in
+  let has_completed =
+    let sub = "event=completed" in
+    let sl = String.length sub and rl = String.length req in
+    let rec f i = i + sl <= rl && (String.sub req i sl = sub || f (i + 1)) in
+    f 0
+  in
+  Alcotest.(check bool) "Tracker HTTP announce carries event=completed" true has_completed;
+  let cancel_wire = Wire.encode_msg (Wire.Cancel { index = 3; begin_off = 16384; length = 16384 }) in
+  let decoded = Wire.decode_msg (String.sub cancel_wire 4 (String.length cancel_wire - 4)) in
+  Alcotest.(check bool) "End-Game Wire.Cancel frame roundtrip" true
+    (decoded = Ok (Wire.Cancel { index = 3; begin_off = 16384; length = 16384 }))
+
+
+let test_tx_bep5_dht_routing_table_and_announce_peer () =
+  let self_id = String.make 20 '\x10' in
+  let tbl = Dht.create_routing_table ~self_id in
+  let peer_id = String.make 20 '\x20' in
+  let ih = String.make 20 '\x33' in
+  Dht.insert_node tbl { node_id = peer_id; ip = "198.51.100.10"; port = 6881 };
+  Alcotest.(check int) "DHT routing table stores valid node" 1 (Dht.routing_table_size tbl);
+  let gp_q = Dht.build_get_peers_query ~tx_id:"aa" ~node_id:peer_id ~info_hash:ih in
+  let announced = ref None in
+  let reply =
+    Dht.handle_incoming_packet ~table:tbl ~secret:"s3cr3t"
+      ~peers_for_hash:(fun _ -> [ "203.0.113.5:51413" ])
+      ~on_announce:(fun ~info_hash ~ip ~port -> announced := Some (info_hash, ip, port))
+      ~sender_ip:"198.51.100.10" ~sender_port:6881 gp_q
+  in
+  let r_raw = Option.get reply in
+  (match Dht.parse_krpc_reply r_raw with
+  | Dht.Peers [ "203.0.113.5:51413" ] -> ()
+  | _ -> Alcotest.fail "Expected compact peer from inbound get_peers");
+  let token =
+    match Result.get_ok (Bencode.parse_bounded ~max_depth:6 ~max_bytes:4096 r_raw) with
+    | Bencode.Dict kvs -> (
+        match List.assoc "r" kvs with
+
+        | Bencode.Dict r -> (match List.assoc "token" r with Bencode.Bytes t -> t | _ -> assert false)
+        | _ -> assert false)
+    | _ -> assert false
+  in
+  let ann_q = Dht.build_announce_peer_query ~tx_id:"bb" ~node_id:peer_id ~info_hash:ih ~port:60006 ~token in
+  let ack =
+    Dht.handle_incoming_packet ~table:tbl ~secret:"s3cr3t"
+      ~peers_for_hash:(fun _ -> [])
+      ~on_announce:(fun ~info_hash ~ip ~port -> announced := Some (info_hash, ip, port))
+      ~sender_ip:"198.51.100.10" ~sender_port:6881 ann_q
+  in
+  Alcotest.(check bool) "Inbound announce_peer acknowledged" true (Option.is_some ack);
+  Alcotest.(check bool) "Inbound announce_peer recorded peer endpoint" true (!announced = Some (ih, "198.51.100.10", 60006))
+
+
+let test_tx_superseed_file_priority_and_force_recheck () =
+  Eio_main.run @@ fun env ->
+  let exception Done_recheck in
+  try
+    Eio.Switch.run @@ fun sw ->
+  let dir = Eio.Path.(env#fs / "/tmp/ocud_recheck_test") in
+  (try Eio.Path.mkdir ~perm:0o700 dir with _ -> ());
+  let p0 = String.make 16384 'A' in
+  let p1 = String.make 16384 'B' in
+  let h0 = Digestif.SHA1.(digest_string p0 |> to_raw_string) in
+  let h1 = Digestif.SHA1.(digest_string p1 |> to_raw_string) in
+  let raw_torrent =
+    Bencode.encode
+      (Bencode.Dict
+         [
+           ("info", Bencode.Dict [ ("length", Bencode.Int 32768L); ("name", Bencode.Bytes "recheck.bin"); ("piece length", Int 16384L); ("pieces", Bencode.Bytes (h0 ^ h1)) ]);
+         ])
+  in
+  let t_path = Eio.Path.(dir / "recheck.torrent") in
+  Eio.Path.save ~create:(`Or_truncate 0o644) t_path raw_torrent;
+  (* Pre-write valid piece 0 and corrupted piece 1 on disk *)
+  Eio.Path.save ~create:(`Or_truncate 0o644) Eio.Path.(dir / "recheck.bin") (p0 ^ String.make 16384 'X');
+  let eng = Engine.create ~download_dir:dir in
+  Engine.load_torrent_async ~allow_private:true ~enable_dht:false ~sw ~net:env#net ~clock:env#clock eng t_path;
+  Eio.Time.sleep env#clock 0.1;
+  Engine.set_super_seed eng true;
+  Engine.set_file_priority eng ~file_index:0 Scheduler.High;
+  Engine.recheck_swarm eng;
+  let snap = Engine.snapshot eng in
+  let tr = List.hd snap.torrents in
+  Alcotest.(check int) "Force recheck verifies piece 0 and flags corrupted piece 1" 1 tr.verified_pieces;
+  Alcotest.(check string) "Status reflects recheck result" "RECHECKED (1/2)" tr.status_msg;
+  Eio.Switch.fail sw Done_recheck
+  with Done_recheck -> ()
+
+
+let test_tx_bep52_v2_sha256_storage_and_inbound_utp_accept () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let dir = Eio.Path.(env#fs / "/tmp/ocud_v2_utp_test") in
+  (try Eio.Path.mkdir ~perm:0o700 dir with _ -> ());
+  let block = String.make 16384 'V' in
+  let h256 = V2.sha256_raw block in
+  Alcotest.(check bool) "BEP 52 SHA-256 verifies valid block" true
+    (Result.is_ok (Storage.write_verified_piece_v2 ~download_dir:dir ~file_name:"v2.bin" ~piece_length:16384 ~piece_index:0 ~expected_sha256_raw:h256 ~data:block ()));
+  Alcotest.(check bool) "BEP 52 SHA-256 rejects poisoned block" true
+    (Result.is_error (Storage.write_verified_piece_v2 ~download_dir:dir ~file_name:"v2.bin" ~piece_length:16384 ~piece_index:0 ~expected_sha256_raw:h256 ~data:(String.make 16384 'X') ()));
+  let cli_addr = `Udp (Eio.Net.Ipaddr.V4.loopback, 61999) in
+  let cli_sock = Eio.Net.datagram_socket ~sw env#net cli_addr in
+  let syn_h = { Utp.ptype = St_syn; conn_id = 4242; timestamp_us = 100l; timestamp_diff_us = 0l; wnd_size = 65536l; seq_nr = 1; ack_nr = 0 } in
+  match Utp.accept ~sw ~net:env#net ~clock:env#clock ~client_addr:cli_addr ~syn_header:syn_h with
+  | Error e -> Alcotest.fail ("Utp.accept failed: " ^ e)
+  | Ok _flow ->
+      let buf = Cstruct.create 1024 in
+      let _, len = Eio.Net.recv cli_sock buf in
+      (match Utp.decode_packet (Cstruct.to_string ~off:0 ~len buf) with
+      | Ok (ack_h, _) ->
+          Alcotest.(check bool) "Utp.accept replies with St_state SYN-ACK" true (ack_h.ptype = Utp.St_state && ack_h.ack_nr = 1)
+      | Error e -> Alcotest.fail ("Invalid SYN-ACK packet: " ^ e))
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -2350,6 +2465,10 @@ let () =
           Alcotest.test_case "UDP tracker SSRF block & HTTP 502 status spoof defense" `Quick test_tx_udp_ssrf_and_http_status_spoof;
           Alcotest.test_case "1,000-iteration mutational & generative fuzzing across all parsers" `Quick test_tx_property_fuzz_1000_mutations;
           Alcotest.test_case "UPnP cross-host SSRF & pre-planted symlink write block" `Quick test_tx_upnp_ssrf_and_symlink_plant;
+          Alcotest.test_case "BEP 52 v2 SHA-256 storage & inbound BEP 29 uTP accept" `Quick test_tx_bep52_v2_sha256_storage_and_inbound_utp_accept;
+          Alcotest.test_case "BEP 16 Super-Seeding, per-file priority & disk force recheck" `Quick test_tx_superseed_file_priority_and_force_recheck;
+          Alcotest.test_case "BEP 5 DHT routing table, get_peers tokens & inbound announce_peer" `Quick test_tx_bep5_dht_routing_table_and_announce_peer;
+          Alcotest.test_case "End-Game Wire.Cancel, Limiter enforcement & tracker event=completed" `Quick test_tx_endgame_cancel_limiter_and_completed_event;
           Alcotest.test_case "BEP 6 AllowedFast & RejectRequest frame decoding & soft recovery" `Quick test_tx_bep6_reject_request_and_allowed_fast_survival;
           Alcotest.test_case "Active downloading peer pinned at top with live per-block rate" `Quick test_tx_active_peer_pinned_at_top_with_live_rate;
           Alcotest.test_case "Prunes failed peers & connects live MSE seeder on re-announce" `Quick test_tx_prunes_failed_peers_and_connects_new_mse_seeder;

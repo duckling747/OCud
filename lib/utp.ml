@@ -270,11 +270,21 @@ let flow_ops = Eio.Flow.Pi.two_way (module Flow_impl)
 
 let connect ~sw ~net ~clock ~host ~port =
   try
-    let addrs = Eio.Time.with_timeout_exn clock 2.0 (fun () -> Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host) in
+    let addrs =
+      match Ipaddr.of_string host with
+      | Ok (Ipaddr.V4 v4) -> [ `Udp (Eio.Net.Ipaddr.of_raw (Ipaddr.V4.to_octets v4), port) ]
+      | Ok (Ipaddr.V6 v6) -> [ `Udp (Eio.Net.Ipaddr.of_raw (Ipaddr.V6.to_octets v6), port) ]
+      | Error _ -> Eio.Time.with_timeout_exn clock 2.0 (fun () -> Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host)
+    in
     match List.find_opt (function `Udp _ -> true | _ -> false) addrs with
     | Some (`Udp (ip, _) as dst) ->
-        let family = Eio.Net.Ipaddr.fold ~v4:(fun _ -> `UdpV4) ~v6:(fun _ -> `UdpV6) ip in
-        let sock = (Eio.Net.datagram_socket ~sw net family :> [ `Generic ] Eio.Net.datagram_socket_ty Eio.Resource.t) in
+        let bind_addr =
+          Eio.Net.Ipaddr.fold
+            ~v4:(fun _ -> `Udp (Eio.Net.Ipaddr.V4.any, 0))
+            ~v6:(fun _ -> `Udp (Eio.Net.Ipaddr.V6.any, 0))
+            ip
+        in
+        let sock = (Eio.Net.datagram_socket ~sw net bind_addr :> [ `Generic ] Eio.Net.datagram_socket_ty Eio.Resource.t) in
         let clock_gen = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
         let conn_id_recv = Random.int 65534 in
         let conn_id_send = seq_inc conn_id_recv in
@@ -315,3 +325,44 @@ let connect ~sw ~net ~clock ~host ~port =
   with
   | Eio.Cancel.Cancelled _ as exn -> raise exn
   | exn -> Error ("uTP connect err: " ^ Printexc.to_string exn)
+
+let accept ~sw ~net ~clock ~client_addr ~syn_header =
+  try
+    let family =
+      match client_addr with
+      | `Udp (ip, _) -> Eio.Net.Ipaddr.fold ~v4:(fun _ -> `UdpV4) ~v6:(fun _ -> `UdpV6) ip
+      | `Unix _ -> `UdpV4
+    in
+    let sock = (Eio.Net.datagram_socket ~sw net family :> [ `Generic ] Eio.Net.datagram_socket_ty Eio.Resource.t) in
+    let conn_id_send = syn_header.conn_id in
+    let conn_id_recv = (syn_header.conn_id + 1) land 0xffff in
+    let st =
+      {
+        sock;
+        dst = client_addr;
+        clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t);
+        conn_id_recv;
+        conn_id_send;
+        seq_nr = 1;
+        ack_nr = syn_header.seq_nr;
+        last_ts_diff = 0l;
+        closed = false;
+        rx_buf = Buffer.create 65536;
+        ooo = Hashtbl.create 16;
+        ledbat = create_ledbat ();
+      }
+    in
+    let ack_hdr =
+      {
+        ptype = St_state;
+        conn_id = st.conn_id_send;
+        timestamp_us = now_us ();
+        timestamp_diff_us = 0l;
+        wnd_size = 65536l;
+        seq_nr = st.seq_nr;
+        ack_nr = st.ack_nr;
+      }
+    in
+    Eio.Net.send sock ~dst:client_addr [ Cstruct.of_string (encode_packet ack_hdr "") ];
+    Ok (Eio.Resource.T (st, flow_ops))
+  with exn -> Error ("uTP inbound accept error: " ^ Printexc.to_string exn)

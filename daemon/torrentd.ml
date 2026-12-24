@@ -90,6 +90,21 @@ let handle_client ~sw ~env engine flow _addr =
           | _ -> ())
       | [ "SEQ"; "ON" ] -> Engine.set_sequential engine true
       | [ "SEQ"; "OFF" ] -> Engine.set_sequential engine false
+      | [ "SUPERSEED"; "ON" ] -> Engine.set_super_seed engine true
+      | [ "SUPERSEED"; "OFF" ] -> Engine.set_super_seed engine false
+      | [ "RECHECK" ] -> Engine.recheck_swarm engine
+      | [ "FILE_PRIO"; idx_s; pr_s ] -> (
+          match int_of_string_opt idx_s with
+          | Some idx ->
+              let pr =
+                match String.lowercase_ascii pr_s with
+
+                | "skip" | "0" -> Scheduler.Skip
+                | "high" | "2" -> Scheduler.High
+                | _ -> Scheduler.Normal
+              in
+              Engine.set_file_priority engine ~file_index:idx pr
+          | None -> ())
       | "DIR" :: rest ->
           let raw_dir = String.trim (String.concat " " rest) in
           if raw_dir <> "" then begin
@@ -180,6 +195,34 @@ let () =
 
 
   start_peer_listener ~sw ~env engine (Engine.listen_port engine);
+  (try
+     let dht_sock = Eio.Net.datagram_socket ~sw env#net (`Udp (Eio.Net.Ipaddr.V4.any, Engine.listen_port engine)) in
+     Eio.Fiber.fork ~sw (fun () ->
+         let buf = Cstruct.create 4096 in
+         while true do
+           try
+             let sender, len = Eio.Net.recv dht_sock buf in
+             let raw = Cstruct.to_string ~off:0 ~len buf in
+             let sender_ip, sender_port =
+               match sender with
+               | `Udp (ip, pt) -> (Fmt.str "%a" Eio.Net.Ipaddr.pp ip, pt)
+               | _ -> ("0.0.0.0", 0)
+             in
+             (match Utp.decode_packet raw with
+             | Ok (syn_h, _) when syn_h.ptype = Utp.St_syn ->
+                 Eio.Fiber.fork ~sw (fun () ->
+                     match Utp.accept ~sw ~net:env#net ~clock:env#clock ~client_addr:sender ~syn_header:syn_h with
+                     | Ok flow ->
+                         let remote_addr = Printf.sprintf "utp:%s:%d" sender_ip sender_port in
+                         Engine.handle_inbound_peer ~clock:env#clock engine ~remote_addr flow
+                     | Error _ -> ())
+             | _ -> (
+                 match Engine.handle_dht_packet ~sw ~net:env#net ~clock:env#clock engine ~sender_ip ~sender_port raw with
+                 | Some reply -> Eio.Net.send dht_sock ~dst:sender [ Cstruct.of_string reply ]
+                 | None -> ()))
+           with _ -> ()
+         done)
+   with _ -> ());
 
   let addr = `Unix socket_path in
   let listening_socket = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:16 addr in

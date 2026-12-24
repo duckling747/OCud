@@ -243,6 +243,10 @@ let () =
         | [ "blocklist"; path ] -> enqueue_cmd ("BLOCKLIST " ^ path)
         | [ "seq"; "on" ] -> enqueue_cmd "SEQ ON"
         | [ "seq"; "off" ] -> enqueue_cmd "SEQ OFF"
+        | [ "superseed"; "on" ] -> enqueue_cmd "SUPERSEED ON"
+        | [ "superseed"; "off" ] -> enqueue_cmd "SUPERSEED OFF"
+        | [ "recheck" ] -> enqueue_cmd "RECHECK"
+        | [ "file"; idx; pr ] -> enqueue_cmd (Printf.sprintf "FILE_PRIO %s %s" idx pr)
         | [ "proxy"; "off" ] -> enqueue_cmd "PROXY OFF"
         | [ "proxy"; h; p ] -> enqueue_cmd (Printf.sprintf "PROXY %s %s" h p)
         | [ "proxy"; h; p; u; pw ] -> enqueue_cmd (Printf.sprintf "PROXY %s %s %s %s" h p u pw)
