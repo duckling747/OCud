@@ -1827,7 +1827,7 @@ let test_tx_rfc3526_mse_known_vector_and_padding_matrix () =
           let pad_c_len = Cstruct.BE.get_uint16 (Cstruct.of_string hdr) 12 in
           let ia_len = Cstruct.BE.get_uint16 (Cstruct.of_string hdr) 14 in
           ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take pad_c_len br));
-          ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take ia_len br));
+          let ia_data = Security.Crypto.decrypt cp (Eio.Buf_read.take ia_len br) in
           let pad_d = String.make 89 '\x5a' in
           let sel = Cstruct.create 14 in
           Cstruct.BE.set_uint64 sel 0 0L;
@@ -1835,8 +1835,8 @@ let test_tx_rfc3526_mse_known_vector_and_padding_matrix () =
           Cstruct.BE.set_uint16 sel 12 89;
           let reply_hs = Wire.build_handshake ~info_hash_raw:ih ~peer_id:"-ML0100-padresponder" in
           send_raw (Security.Crypto.encrypt cp (Cstruct.to_string sel ^ pad_d ^ reply_hs));
-          let cli_hs = Security.Crypto.decrypt cp (Eio.Buf_read.take 68 br) in
-          Alcotest.(check int) "Received 68-byte encrypted BEP3 handshake after Step 4" 68 (String.length cli_hs)));
+          let cli_hs = if String.length ia_data >= 68 then String.sub ia_data 0 68 else Security.Crypto.decrypt cp (Eio.Buf_read.take 68 br) in
+          Alcotest.(check int) "Received 68-byte encrypted BEP3 handshake in Step 3 IA" 68 (String.length cli_hs)));
   let cflow = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
   match Wire.negotiate_outbound ~policy:Require_encrypted ~info_hash_raw:ih ~peer_id:"-ML0100-padinitiator" cflow with
   | Error e -> Alcotest.fail ("MSE with PadB + PadD failed: " ^ e)
@@ -2029,7 +2029,7 @@ let test_tx_mse_strict_rc4_crypto_provide_flag () =
     Eio.Time.sleep env#clock 0.05;
     !seen
   in
-  Alcotest.(check int32) "Require_encrypted advertises crypto_provide=3 (RC4 + MSE header)" 3l (capture_crypto_provide Require_encrypted);
+  Alcotest.(check int32) "Require_encrypted advertises crypto_provide=2 (RC4-only)" 2l (capture_crypto_provide Require_encrypted);
   Alcotest.(check int32) "Prefer_encrypted advertises crypto_provide=3 (RC4 + MSE header)" 3l (capture_crypto_provide Prefer_encrypted)
 
 

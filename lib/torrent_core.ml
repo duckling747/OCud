@@ -79,7 +79,7 @@ module Engine = struct
   let create ~download_dir =
     let rnd = In_channel.with_open_bin "/dev/urandom" (fun ic -> really_input_string ic 6) in
     let peer_id = "-ML0100-" ^ String.concat "" (List.init 6 (fun i -> Printf.sprintf "%02x" (Char.code rnd.[i]))) in
-    let t = { download_dir; peer_id; next_id = 1; swarms = []; selected_id = None; blocklist = Security.Blocklist.empty; block_rules = []; session_paths = []; encryption_policy = Security.Require_encrypted; logs = []; tick = 0; dial_sem = Eio.Semaphore.make 96; dht_table = Dht.create_routing_table ~self_id:peer_id; dht_secret = String.init 16 (fun _ -> Char.chr (Random.int 256)); down_limiter = Limiter.create_bucket ~max_kbps:0; up_limiter = Limiter.create_bucket ~max_kbps:0; proxy = None; listen_port = 60006 } in
+    let t = { download_dir; peer_id; next_id = 1; swarms = []; selected_id = None; blocklist = Security.Blocklist.empty; block_rules = []; session_paths = []; encryption_policy = Security.Require_encrypted; logs = []; tick = 0; dial_sem = Eio.Semaphore.make 48; dht_table = Dht.create_routing_table ~self_id:peer_id; dht_secret = String.init 16 (fun _ -> Char.chr (Random.int 256)); down_limiter = Limiter.create_bucket ~max_kbps:0; up_limiter = Limiter.create_bucket ~max_kbps:0; proxy = None; listen_port = 60006 } in
     (match Resume.load_security_state ~download_dir with
     | None -> ()
     | Some (pol, rules, port) ->

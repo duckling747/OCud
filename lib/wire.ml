@@ -231,7 +231,7 @@ let read_msg ch =
   else if len = 0 then Ok KeepAlive
   else decode_msg (recv_bytes ch len)
 
-let try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br =
+let try_mse_handshake ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
   try
     let kp = Security.Crypto.generate_dh_keypair () in
     let pad_a_len = 16 + Random.int 48 in
@@ -249,13 +249,14 @@ let try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br =
         let req1 = sha1_raw ("req1" ^ s) in
         let req2_xor_3 = xor20 (sha1_raw ("req2" ^ info_hash_raw)) (sha1_raw ("req3" ^ s)) in
         let cp = Security.Crypto.derive_ciphers ~role:Initiator ~shared_secret:s ~info_hash_raw in
-        (* Encrypted VC (8 zero bytes) + crypto_provide (3 = RC4 | Header) + len(padC)=0 + len(IA)=0 (libtorrent standard) *)
+        (* Encrypted VC (8 zero bytes) + crypto_provide (3 = RC4 | Header) + len(padC)=0 + len(IA)=68 + ENCRYPT(IA) *)
+        let our_hs = build_handshake ~info_hash_raw ~peer_id in
         let enc_hdr = Cstruct.create 16 in
         Cstruct.BE.set_uint64 enc_hdr 0 0L;
-        Cstruct.BE.set_uint32 enc_hdr 8 3l;
+        Cstruct.BE.set_uint32 enc_hdr 8 (if rc4_only then 2l else 3l);
         Cstruct.BE.set_uint16 enc_hdr 12 0;
-        Cstruct.BE.set_uint16 enc_hdr 14 0;
-        let enc_payload = Security.Crypto.encrypt cp (Cstruct.to_string enc_hdr) in
+        Cstruct.BE.set_uint16 enc_hdr 14 (String.length our_hs);
+        let enc_payload = Security.Crypto.encrypt cp (Cstruct.to_string enc_hdr ^ our_hs) in
         send_raw (req1 ^ req2_xor_3 ^ enc_payload);
         (* Synchronize on ENCRYPT(VC) across unencrypted PadB bytes without advancing dec_state *)
         let expected_vc = Security.Crypto.peek_decrypt_keystream8 cp in
@@ -284,8 +285,6 @@ let try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br =
             if Int32.logand crypto_select 3l = 0l then Error "Peer selected unsupported MSE crypto mode"
             else
               let use_rc4 = Int32.logand crypto_select 2l <> 0l in
-              let our_hs = build_handshake ~info_hash_raw ~peer_id in
-              send_raw (if use_rc4 then Security.Crypto.encrypt cp our_hs else our_hs);
               let raw_rx = Eio.Buf_read.take 68 br in
               let rx_hs = if use_rc4 then Security.Crypto.decrypt cp raw_rx else raw_rx in
               match parse_handshake ~expected_info_hash:info_hash_raw rx_hs with
@@ -311,7 +310,7 @@ let negotiate_outbound ~policy ~info_hash_raw ~peer_id flow =
   let br = Eio.Buf_read.of_flow ~max_size:(256 * 1024) flow in
   match policy with
   | Security.Allow_plaintext -> try_plaintext_handshake ~info_hash_raw ~peer_id ~send_raw br
-  | Security.Require_encrypted -> try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br
+  | Security.Require_encrypted -> try_mse_handshake ~rc4_only:true ~info_hash_raw ~peer_id ~send_raw br
   | Security.Prefer_encrypted -> (
       match try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br with
       | Ok _ as ok -> ok
