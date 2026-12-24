@@ -34,6 +34,9 @@ module Engine = struct
     mutable status_msg : string;
     mutable peers : peer_info list;
     active_workers : (string, unit) Hashtbl.t;
+    tried_addrs : (string, unit) Hashtbl.t;
+    mutable diag_logged : int;
+    mutable mse_diag_logged : int;
     mutable down_rate_kbps : float;
     mutable up_rate_kbps : float;
   }
@@ -50,6 +53,7 @@ module Engine = struct
     mutable encryption_policy : Security.encryption_policy;
     mutable logs : string list;
     mutable tick : int;
+    dial_sem : Eio.Semaphore.t;
     down_limiter : Limiter.bucket;
     up_limiter : Limiter.bucket;
     mutable proxy : Socks5.proxy_config option;
@@ -69,7 +73,7 @@ module Engine = struct
   let create ~download_dir =
     let rnd = In_channel.with_open_bin "/dev/urandom" (fun ic -> really_input_string ic 6) in
     let peer_id = "-ML0100-" ^ String.concat "" (List.init 6 (fun i -> Printf.sprintf "%02x" (Char.code rnd.[i]))) in
-    let t = { download_dir; peer_id; next_id = 1; swarms = []; selected_id = None; blocklist = Security.Blocklist.empty; block_rules = []; session_paths = []; encryption_policy = Security.Require_encrypted; logs = []; tick = 0; down_limiter = Limiter.create_bucket ~max_kbps:0; up_limiter = Limiter.create_bucket ~max_kbps:0; proxy = None; listen_port = 60006 } in
+    let t = { download_dir; peer_id; next_id = 1; swarms = []; selected_id = None; blocklist = Security.Blocklist.empty; block_rules = []; session_paths = []; encryption_policy = Security.Require_encrypted; logs = []; tick = 0; dial_sem = Eio.Semaphore.make 48; down_limiter = Limiter.create_bucket ~max_kbps:0; up_limiter = Limiter.create_bucket ~max_kbps:0; proxy = None; listen_port = 60006 } in
     (match Resume.load_security_state ~download_dir with
     | None -> ()
     | Some (pol, rules, port) ->
@@ -86,10 +90,12 @@ module Engine = struct
   let update_peer s addr fn = s.peers <- List.map (fun p -> if p.addr = addr then fn p else p) s.peers
 
   let append_peers_bounded s new_entries =
-    let combined = s.peers @ new_entries in
+    let active_dl = List.filter (fun p -> p.down_kbps > 0.0 || p.up_kbps > 0.0) s.peers in
+    let connected = List.filter (fun p -> p.rtt_ms > 0 && p.down_kbps = 0.0 && p.up_kbps = 0.0) s.peers in
+    let other = List.filter (fun p -> p.rtt_ms = 0 && p.down_kbps = 0.0 && p.up_kbps = 0.0) s.peers in
+    let combined = active_dl @ connected @ new_entries @ other in
     let max_peers = 200 in
-    let len = List.length combined in
-    s.peers <- (if len <= max_peers then combined else List.filteri (fun i _ -> i >= len - max_peers) combined)
+    s.peers <- List.filteri (fun i _ -> i < max_peers) combined
 
   let dial_peer_racing ~sw ~net ~clock ~host ~service =
     let port_num = Option.value ~default:6881 (int_of_string_opt service) in
@@ -98,11 +104,11 @@ module Engine = struct
     let exception Race_won in
     let try_tcp race_sw =
       try
-        let addrs = Eio.Time.with_timeout_exn clock 2.5 (fun () -> Eio.Net.getaddrinfo_stream ~service net host) in
+        let addrs = Eio.Time.with_timeout_exn clock 1.5 (fun () -> Eio.Net.getaddrinfo_stream ~service net host) in
         match addrs with
         | [] -> last_err := "no tcp addr"
         | sa :: _ ->
-            let f = Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.connect ~sw net sa) in
+            let f = Eio.Time.with_timeout_exn clock 1.5 (fun () -> Eio.Net.connect ~sw net sa) in
             if !winner = None then begin
               winner := Some (f :> Eio.Flow.two_way_ty Eio.Resource.t);
               Eio.Switch.fail race_sw Race_won
@@ -191,13 +197,24 @@ module Engine = struct
               in
               let rtt_ms = int_of_float ((Unix.gettimeofday () -. t0) *. 1000.0) in
               (match hs_res with
-              | Error e -> update_peer s addr (fun p -> { p with client = "sec-drop: " ^ e })
+              | Error e ->
+                  if s.mse_diag_logged < 8 then begin
+                    s.mse_diag_logged <- s.mse_diag_logged + 1;
+                    push_log t (Printf.sprintf "#%d MSE drop %s: %s" s.id addr e)
+                  end;
+                  update_peer s addr (fun p -> { p with client = "sec-drop: " ^ e })
               | Ok (ch, remote_id, cipher_label) ->
                   let client_name = Wire.decode_client_name remote_id in
                   update_peer s addr (fun p -> { p with client = client_name; cipher = cipher_label; rtt_ms });
                   push_log t (Printf.sprintf "#%d [%s] Handshake OK <- %s (%s, %dms)" s.id cipher_label addr client_name rtt_ms);
+                  let connected_cnt = List.length (List.filter (fun p -> p.rtt_ms > 0) s.peers) in
+                  if Array.for_all ((=) Missing) s.piece_states then
+                    s.status_msg <- Printf.sprintf "CONNECTED (%d PEERS) - WAITING UNCHOKE" connected_cnt;
                   let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]) ]) in
                   Wire.send_msg ch (Wire.Extended { ext_id = 0; payload = ext_hs });
+                  let has_any = Array.exists (fun st -> st = Verified) s.piece_states in
+                  if has_any then Wire.send_msg ch (Wire.Bitfield (Wire.encode_bitfield s.piece_states))
+                  else Wire.send_msg ch Wire.HaveNone;
                   Wire.send_msg ch Wire.Interested;
                   let peer_bf = ref "" in
                   let peer_all = ref false in
@@ -227,6 +244,7 @@ module Engine = struct
                               | _ -> ()
                             done
                           in
+                          let exception Piece_aborted_soft in
                           (try
                              fill_pipeline ();
                              while !received < total_blocks do
@@ -235,11 +253,20 @@ module Engine = struct
                                    Bytes.blit_string block 0 piece_buf begin_off (String.length block);
                                    decr in_flight;
                                    incr received;
+                                   let elapsed = max 0.005 (Unix.gettimeofday () -. t_piece0) in
+                                   let cur_kbps = float_of_int (!received * 16384) /. 1024.0 /. elapsed in
+                                   update_peer s addr (fun p -> { p with down_kbps = cur_kbps });
+                                   s.down_rate_kbps <- cur_kbps;
+                                   let active, rest = List.partition (fun p -> p.down_kbps > 0.0 || p.up_kbps > 0.0) s.peers in
+                                   s.peers <- active @ rest;
                                    fill_pipeline ()
                                | Ok Wire.Choke ->
                                    peer_unchoked := false;
-                                   failwith "choked mid-pipeline"
-                               | _ -> ()
+                                   raise Piece_aborted_soft
+                               | Ok (Wire.RejectRequest _) ->
+                                   raise Piece_aborted_soft
+                               | Error e -> failwith e
+                               | Ok _ -> ()
                              done;
                              let dt = max 0.001 (Unix.gettimeofday () -. t_piece0) in
                              let kbps = float_of_int plen /. 1024.0 /. dt in
@@ -262,15 +289,25 @@ module Engine = struct
                                  s.piece_states.(pidx) <- Missing;
                                  push_log t (Printf.sprintf "#%d %s — AUTO-BANNING %s" s.id err addr);
                                  ban_ip_rule t addr)
-                           with exn ->
-                             if s.piece_states.(pidx) = Requested then s.piece_states.(pidx) <- Missing;
-                             raise exn)
+                           with
+                           | Piece_aborted_soft ->
+                               if s.piece_states.(pidx) = Requested then s.piece_states.(pidx) <- Missing
+                           | exn ->
+                               if s.piece_states.(pidx) = Requested then s.piece_states.(pidx) <- Missing;
+                               raise exn)
                     end
-                  in                  Fun.protect
+                  in                  Eio.Fiber.fork ~sw (fun () ->
+                      try
+                        while not s.paused do
+                          Eio.Time.sleep clock 25.0;
+                          Wire.send_msg ch Wire.KeepAlive
+                        done
+                      with _ -> ());
+                  Fun.protect
                     ~finally:(fun () -> Scheduler.on_peer_disconnect s.scheduler ~bitfield:!peer_bf ~extra_have)
                     (fun () ->
                       while (not s.paused) && (cipher_label <> "TCP/BEP3" || t.encryption_policy <> Security.Require_encrypted) do
-                        match Eio.Time.with_timeout_exn clock 15.0 (fun () -> Wire.read_msg ch) with
+                        match Eio.Time.with_timeout_exn clock 90.0 (fun () -> Wire.read_msg ch) with
                         | Error e -> failwith e
                         | Ok Wire.KeepAlive -> ()
                         | Ok Wire.Choke -> peer_unchoked := false
@@ -279,9 +316,10 @@ module Engine = struct
                             for i = 0 to Array.length s.piece_states - 1 do
                               Scheduler.on_have s.scheduler ~piece_index:i
                             done;
+                            Wire.send_msg ch Wire.Interested;
                             maybe_download ()
                         | Ok Wire.HaveNone -> peer_all := false
-                        | Ok (Wire.Extended { ext_id = 2; payload }) ->
+                        | Ok (Wire.Extended { ext_id; payload }) when ext_id > 0 ->
                             let pex_peers = Wire.parse_pex_payload payload in
                             if pex_peers <> [] then begin
                               let valid = List.filter (fun ep -> not (Security.Blocklist.is_blocked_endpoint t.blocklist ep)) pex_peers in
@@ -300,6 +338,7 @@ module Engine = struct
                         | Ok (Wire.Bitfield bf) ->
                             peer_bf := bf;
                             Scheduler.on_bitfield s.scheduler ~bitfield:bf;
+                            Wire.send_msg ch Wire.Interested;
                             maybe_download ()
                         | Ok (Wire.Have idx) ->
                             if idx >= 0 && idx < Array.length s.piece_states && not (Hashtbl.mem extra_have idx) then begin
@@ -309,32 +348,43 @@ module Engine = struct
                             maybe_download ()
                         | Ok Wire.Unchoke ->
                             peer_unchoked := true;
+                            push_log t (Printf.sprintf "#%d [%s] UNCHOKED by %s — requesting rarest piece..." s.id cipher_label addr);
                             maybe_download ()
                         | Ok _ -> ()
                       done))
         with
         | Eio.Cancel.Cancelled _ as exn -> raise exn
-        | exn -> update_peer s addr (fun p -> if p.down_kbps = 0.0 then { p with client = "err: " ^ Printexc.to_string exn } else p))
+        | exn ->
+            let msg = Printexc.to_string exn in
+            if s.diag_logged < 6 then begin
+              s.diag_logged <- s.diag_logged + 1;
+              push_log t (Printf.sprintf "#%d Peer %s failed: %s" s.id addr msg)
+            end;
+            update_peer s addr (fun p -> if p.down_kbps = 0.0 then { p with client = "err: " ^ msg } else p))
 
   and add_discovered_peers ~sw ~net ~clock t s ~client ~cipher addrs =
+    let is_ipv6 ep = String.length ep > 0 && ep.[0] = '[' in
+    let ordered_addrs =
+      let v4, v6 = List.partition (fun ep -> not (is_ipv6 ep)) addrs in
+      v4 @ v6
+    in
     let new_peers =
       List.filter_map
-        (fun addr -> if Security.Blocklist.is_blocked_endpoint t.blocklist addr || List.exists (fun p -> p.addr = addr) s.peers then None else Some { addr; client; cipher; down_kbps = 0.0; up_kbps = 0.0; rtt_ms = 0 })
-        addrs
+        (fun addr -> if Security.Blocklist.is_blocked_endpoint t.blocklist addr || Hashtbl.mem s.tried_addrs addr || List.exists (fun p -> p.addr = addr) s.peers then None else (Hashtbl.add s.tried_addrs addr (); Some { addr; client; cipher; down_kbps = 0.0; up_kbps = 0.0; rtt_ms = 0 }))
+        ordered_addrs
     in
     append_peers_bounded s new_peers;
     if Hashtbl.length s.active_workers = 0 then s.status_msg <- Printf.sprintf "SWARM READY (%d PEERS)" (List.length s.peers);
-    let sem = Eio.Semaphore.make 32 in
     List.iter
       (fun p ->
         if not (Hashtbl.mem s.active_workers p.addr) then begin
           Hashtbl.add s.active_workers p.addr ();
           Eio.Fiber.fork ~sw (fun () ->
-              Eio.Semaphore.acquire sem;
+              Eio.Semaphore.acquire t.dial_sem;
               Fun.protect
                 ~finally:(fun () ->
                   Hashtbl.remove s.active_workers p.addr;
-                  Eio.Semaphore.release sem)
+                  Eio.Semaphore.release t.dial_sem)
                 (fun () -> run_peer_worker ~net ~clock t s p.addr))
         end)
       new_peers
@@ -375,7 +425,7 @@ module Engine = struct
     in
     loop ()
 
-  let load_torrent_async ?(allow_private = false) ~sw ~net ~clock t torrent_path =
+  let load_torrent_async ?(allow_private = false) ?(enable_dht = true) ~sw ~net ~clock t torrent_path =
     Eio.Fiber.fork ~sw (fun () ->
         try
           let raw = Eio.Path.load torrent_path in
@@ -392,7 +442,7 @@ module Engine = struct
               let total_mb = Int64.to_float meta.total_length /. 1048576.0 in
               let num_p = Array.length meta.piece_hashes in
               let scheduler = Scheduler.create ~num_pieces:num_p ~piece_length:meta.piece_length ~total_length:meta.total_length in
-              let s = { id; meta; swarm_dir = t.download_dir; total_mb; piece_states = (match Resume.load_swarm_resume ~download_dir:t.download_dir ~info_hash_hex:meta.info_hash_hex ~expected_len:num_p with Some st -> st | None -> Array.make num_p Missing); scheduler; paused = false; cancel_fn = (fun () -> ()); status_msg = "DISCOVERING PEERS..."; peers = []; active_workers = Hashtbl.create 32; down_rate_kbps = 0.0; up_rate_kbps = 0.0 } in
+              let s = { id; meta; swarm_dir = t.download_dir; total_mb; piece_states = (match Resume.load_swarm_resume ~download_dir:t.download_dir ~info_hash_hex:meta.info_hash_hex ~expected_len:num_p with Some st -> st | None -> Array.make num_p Missing); scheduler; paused = false; cancel_fn = (fun () -> ()); status_msg = "DISCOVERING PEERS..."; peers = []; active_workers = Hashtbl.create 32; tried_addrs = Hashtbl.create 512; diag_logged = 0; mse_diag_logged = 0; down_rate_kbps = 0.0; up_rate_kbps = 0.0 } in
               t.swarms <- t.swarms @ [ s ];
               t.selected_id <- Some id;
               push_log t (Printf.sprintf "#%d Loaded %s (%.1f MB, %d KB/piece, %d webseeds)" id meta.name total_mb (meta.piece_length / 1024) (List.length meta.webseeds));
@@ -424,9 +474,41 @@ module Engine = struct
                     (if meta.trackers <> [] then meta.trackers
                      else [ "udp://tracker.opentrackr.org:1337/announce"; "udp://open.stealth.si:80/announce"; "udp://tracker.torrent.eu.org:451/announce" ]))
                 (fun () ->
-                  let dht_peers = Dht.find_peers ~net ~clock ~info_hash_raw:meta.info_hash_raw ~log:(fun msg -> push_log t (Printf.sprintf "#%d %s" id msg)) () in
-                  push_log t (Printf.sprintf "#%d DHT finished: %d peers" id (List.length dht_peers));
-                  add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"DHT/BEP5" dht_peers))
+                  if enable_dht then begin
+                    let dht_peers = Dht.find_peers ~net ~clock ~info_hash_raw:meta.info_hash_raw ~log:(fun msg -> push_log t (Printf.sprintf "#%d %s" id msg)) () in
+                    push_log t (Printf.sprintf "#%d DHT finished: %d peers" id (List.length dht_peers));
+                    add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"DHT/BEP5" dht_peers
+                  end);
+              let trk_urls =
+                if meta.trackers <> [] then meta.trackers
+                else [ "udp://tracker.opentrackr.org:1337/announce"; "udp://open.stealth.si:80/announce"; "udp://tracker.torrent.eu.org:451/announce" ]
+              in
+              while (not s.paused) && Array.exists (fun st -> st <> Verified) s.piece_states do
+                for _ = 1 to 12 do
+                  if (not s.paused) && Array.exists (fun st -> st <> Verified) s.piece_states then
+                    Eio.Time.sleep clock 1.0
+                done;
+                let incomplete = Array.exists (fun st -> st <> Verified) s.piece_states in
+                let live_cnt = List.length (List.filter (fun p -> p.rtt_ms > 0) s.peers) in
+                if incomplete && (Hashtbl.length s.active_workers < 8 || live_cnt < 2) && not s.paused then begin
+                  Eio.Fiber.List.iter
+                    (fun url ->
+                      let res =
+                        if String.starts_with ~prefix:"udp://" url then Tracker.announce_udp ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length
+                        else if String.starts_with ~prefix:"http://" url then Tracker.announce_http ~allow_private ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        else if String.starts_with ~prefix:"https://" url then Tracker.announce_https ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        else Error "Unsupported"
+                      in
+                      match res with
+                      | Ok addrs -> add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"TRK/REANN" addrs
+                      | Error _ -> ())
+                    trk_urls;
+                  if enable_dht && t.encryption_policy = Security.Require_encrypted then begin
+                    let more_dht = Dht.find_peers ~net ~clock ~info_hash_raw:meta.info_hash_raw ~log:(fun _ -> ()) () in
+                    add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"DHT/REANN" more_dht
+                  end
+                end
+              done)
         with
 
         | Exit | Eio.Cancel.Cancelled _ -> ()
@@ -676,11 +758,14 @@ module Engine = struct
       | Security.Allow_plaintext -> (Security.Require_encrypted, "REQUIRE_ENCRYPTED (MSE-RC4)")
     in
     t.encryption_policy <- next;
-    if next = Security.Require_encrypted then
-      List.iter
-        (fun s ->
-          s.peers <- List.filter (fun peer -> peer.cipher <> "TCP/BEP3") s.peers)
-        t.swarms;
+    List.iter
+      (fun s ->
+        Hashtbl.clear s.tried_addrs;
+        if next = Security.Require_encrypted then begin
+          s.peers <- List.filter (fun peer -> peer.cipher = "MSE-RC4" || peer.cipher = "MSE-HDR") s.peers;
+          if s.peers = [] then s.status_msg <- "DISCOVERING MSE-RC4 PEERS..."
+        end)
+      t.swarms;
     Resume.save_security_state ~download_dir:t.download_dir ~policy:next ~rules:t.block_rules ~listen_port:t.listen_port ();
     push_log t ("SEC: Encryption policy -> " ^ label)
 

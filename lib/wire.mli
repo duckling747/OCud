@@ -13,6 +13,8 @@ type msg =
   | SuggestPiece of int
   | HaveAll
   | HaveNone
+  | RejectRequest of { index : int; begin_off : int; length : int }
+  | AllowedFast of int
 
 type channel
 

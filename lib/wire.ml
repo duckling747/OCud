@@ -13,6 +13,8 @@ type msg =
   | SuggestPiece of int
   | HaveAll
   | HaveNone
+  | RejectRequest of { index : int; begin_off : int; length : int }
+  | AllowedFast of int
 
 type channel = {
   send_raw : string -> unit;
@@ -141,6 +143,20 @@ let encode_msg = function
       Cstruct.to_string cs
   | HaveAll -> "\x00\x00\x00\x01\x0e"
   | HaveNone -> "\x00\x00\x00\x01\x0f"
+  | RejectRequest { index; begin_off; length } ->
+      let cs = Cstruct.create 17 in
+      Cstruct.BE.set_uint32 cs 0 13l;
+      Cstruct.set_uint8 cs 4 16;
+      Cstruct.BE.set_uint32 cs 5 (Int32.of_int index);
+      Cstruct.BE.set_uint32 cs 9 (Int32.of_int begin_off);
+      Cstruct.BE.set_uint32 cs 13 (Int32.of_int length);
+      Cstruct.to_string cs
+  | AllowedFast idx ->
+      let cs = Cstruct.create 9 in
+      Cstruct.BE.set_uint32 cs 0 5l;
+      Cstruct.set_uint8 cs 4 17;
+      Cstruct.BE.set_uint32 cs 5 (Int32.of_int idx);
+      Cstruct.to_string cs
   | Cancel { index; begin_off; length } ->
       let cs = Cstruct.create 17 in
       Cstruct.BE.set_uint32 cs 0 13l;
@@ -175,6 +191,12 @@ let decode_msg payload =
     | 13, 5 -> (match get_u32_checked cs 1 with Some i -> Ok (SuggestPiece i) | None -> Error "Invalid SuggestPiece index")
     | 14, 1 -> Ok HaveAll
     | 15, 1 -> Ok HaveNone
+    | 16, 13 ->
+        (match (get_u32_checked cs 1, get_u32_checked cs 5, get_u32_checked cs 9) with
+        | Some index, Some begin_off, Some length -> Ok (RejectRequest { index; begin_off; length })
+        | _ -> Error "Invalid RejectRequest bounds")
+
+    | 17, 5 -> (match get_u32_checked cs 1 with Some i -> Ok (AllowedFast i) | None -> Error "Invalid AllowedFast index")
     | 8, 13 ->
         (match (get_u32_checked cs 1, get_u32_checked cs 5, get_u32_checked cs 9) with
         | Some index, Some begin_off, Some length when length > 0 && length <= 131072 ->
@@ -212,7 +234,14 @@ let read_msg ch =
 let try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br =
   try
     let kp = Security.Crypto.generate_dh_keypair () in
-    send_raw (Security.Crypto.public_key_bytes kp);
+    let pad_a_len = 16 + Random.int 48 in
+    let pad_a = String.init pad_a_len (fun _ -> Char.chr (Random.int 256)) in
+    send_raw (Security.Crypto.public_key_bytes kp ^ pad_a);
+    Eio.Buf_read.ensure br 20;
+    let head20 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 20) in
+    if String.equal head20 proto_header then
+      Error "Peer is plaintext-only (rejected under Require_encrypted)"
+    else
     let remote_pub = Eio.Buf_read.take 96 br in
     match Security.Crypto.compute_shared_secret kp ~remote_pub_bytes:remote_pub with
     | Error e -> Error e
@@ -220,19 +249,18 @@ let try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br =
         let req1 = sha1_raw ("req1" ^ s) in
         let req2_xor_3 = xor20 (sha1_raw ("req2" ^ info_hash_raw)) (sha1_raw ("req3" ^ s)) in
         let cp = Security.Crypto.derive_ciphers ~role:Initiator ~shared_secret:s ~info_hash_raw in
-        (* Encrypted VC (8 zero bytes) + crypto_provide (0x00000002 = RC4) + len(padC)=0 + len(IA)=68 + Initial Payload (BEP 3 handshake) *)
-        let ia = build_handshake ~info_hash_raw ~peer_id in
+        (* Encrypted VC (8 zero bytes) + crypto_provide (3 = RC4 | Header) + len(padC)=0 + len(IA)=0 (libtorrent standard) *)
         let enc_hdr = Cstruct.create 16 in
         Cstruct.BE.set_uint64 enc_hdr 0 0L;
-        Cstruct.BE.set_uint32 enc_hdr 8 2l;
+        Cstruct.BE.set_uint32 enc_hdr 8 3l;
         Cstruct.BE.set_uint16 enc_hdr 12 0;
-        Cstruct.BE.set_uint16 enc_hdr 14 (String.length ia);
-        let enc_payload = Security.Crypto.encrypt cp (Cstruct.to_string enc_hdr ^ ia) in
+        Cstruct.BE.set_uint16 enc_hdr 14 0;
+        let enc_payload = Security.Crypto.encrypt cp (Cstruct.to_string enc_hdr) in
         send_raw (req1 ^ req2_xor_3 ^ enc_payload);
-        (* Synchronize on ENCRYPT(VC) across up to 512 unencrypted PadB bytes without advancing dec_state *)
+        (* Synchronize on ENCRYPT(VC) across unencrypted PadB bytes without advancing dec_state *)
         let expected_vc = Security.Crypto.peek_decrypt_keystream8 cp in
         let rec sync_vc attempts =
-          if attempts > 512 then Error "MSE VC sync failed (peer likely plaintext-only)"
+          if attempts > 4096 then Error "MSE VC sync failed (peer likely plaintext-only)"
           else begin
             Eio.Buf_read.ensure br 8;
             let peek8 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 8) in
@@ -253,12 +281,20 @@ let try_mse_handshake ~info_hash_raw ~peer_id ~send_raw br =
             let crypto_select = Cstruct.BE.get_uint32 cs 0 in
             let pad_d_len = Cstruct.BE.get_uint16 cs 4 in
             if pad_d_len > 0 then ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take pad_d_len br));
-            if Int32.logand crypto_select 2l = 0l then Error "Peer did not select RC4 stream encryption"
+            if Int32.logand crypto_select 3l = 0l then Error "Peer selected unsupported MSE crypto mode"
             else
-              let rx_hs = Security.Crypto.decrypt cp (Eio.Buf_read.take 68 br) in
+              let use_rc4 = Int32.logand crypto_select 2l <> 0l in
+              let our_hs = build_handshake ~info_hash_raw ~peer_id in
+              send_raw (if use_rc4 then Security.Crypto.encrypt cp our_hs else our_hs);
+              let raw_rx = Eio.Buf_read.take 68 br in
+              let rx_hs = if use_rc4 then Security.Crypto.decrypt cp raw_rx else raw_rx in
               match parse_handshake ~expected_info_hash:info_hash_raw rx_hs with
               | Error e -> Error e
-              | Ok remote_id -> Ok ({ send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4")))
+              | Ok remote_id ->
+                  if use_rc4 then
+                    Ok ({ send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4")
+                  else
+                    Ok ({ send_raw; br; cipher = None }, remote_id, "MSE-HDR")))
   with exn -> Error ("MSE handshake err: " ^ Printexc.to_string exn)
 
 let try_plaintext_handshake ~info_hash_raw ~peer_id ~send_raw br =
@@ -294,7 +330,7 @@ let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
     | Ok s -> (
         let expected_req1 = sha1_raw ("req1" ^ s) in
         let rec sync_req1 attempts =
-          if attempts > 512 then Error "MSE req1 hash mismatch"
+          if attempts > 4096 then Error "MSE req1 hash mismatch"
           else begin
             Eio.Buf_read.ensure br 20;
             let peek20 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 20) in
@@ -325,23 +361,35 @@ let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
           let cp = Security.Crypto.derive_ciphers ~role:Responder ~shared_secret:s ~info_hash_raw in
           let enc_hdr = Security.Crypto.decrypt cp (Eio.Buf_read.take 16 br) in
           let cs = Cstruct.of_string enc_hdr in
+          let crypto_provide = Cstruct.BE.get_uint32 cs 8 in
           let pad_c_len = Cstruct.BE.get_uint16 cs 12 in
           let ia_len = Cstruct.BE.get_uint16 cs 14 in
           if pad_c_len > 0 then ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take pad_c_len br));
           let ia = if ia_len > 0 then Security.Crypto.decrypt cp (Eio.Buf_read.take ia_len br) else "" in
-          let sel_hdr = Cstruct.create 14 in
-          Cstruct.BE.set_uint64 sel_hdr 0 0L;
-          Cstruct.BE.set_uint32 sel_hdr 8 2l;
-          Cstruct.BE.set_uint16 sel_hdr 12 0;
-          let reply_hs = build_handshake ~info_hash_raw ~peer_id in
-          send_raw (Security.Crypto.encrypt cp (Cstruct.to_string sel_hdr ^ reply_hs));
-          let client_hs =
-            if String.length ia >= 68 then String.sub ia 0 68
-            else Security.Crypto.decrypt cp (Eio.Buf_read.take 68 br)
-          in
-          (match parse_handshake ~expected_info_hash:info_hash_raw client_hs with
-          | Error e -> Error e
-          | Ok remote_id -> Ok (info_hash_raw, { send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4")))
+          if Int32.logand crypto_provide 3l = 0l then Error "Peer offered unsupported crypto_provide"
+          else
+            let use_rc4 = Int32.logand crypto_provide 2l <> 0l in
+            let chosen = if use_rc4 then 2l else 1l in
+            let sel_hdr = Cstruct.create 14 in
+            Cstruct.BE.set_uint64 sel_hdr 0 0L;
+            Cstruct.BE.set_uint32 sel_hdr 8 chosen;
+            Cstruct.BE.set_uint16 sel_hdr 12 0;
+            send_raw (Security.Crypto.encrypt cp (Cstruct.to_string sel_hdr));
+            let client_hs =
+              if String.length ia >= 68 then String.sub ia 0 68
+              else
+                let raw_hs = Eio.Buf_read.take 68 br in
+                if use_rc4 then Security.Crypto.decrypt cp raw_hs else raw_hs
+            in
+            let reply_hs = build_handshake ~info_hash_raw ~peer_id in
+            send_raw (if use_rc4 then Security.Crypto.encrypt cp reply_hs else reply_hs);
+            (match parse_handshake ~expected_info_hash:info_hash_raw client_hs with
+            | Error e -> Error e
+            | Ok remote_id ->
+                if use_rc4 then
+                  Ok (info_hash_raw, { send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4")
+                else
+                  Ok (info_hash_raw, { send_raw; br; cipher = None }, remote_id, "MSE-HDR")))
   with exn -> Error ("Inbound MSE err: " ^ Printexc.to_string exn)
 
 let accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br =

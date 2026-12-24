@@ -155,10 +155,43 @@ let () =
 
   let console_open = ref false in
   let console_buf = ref "" in
-  let pending_cmd = ref "GET_STATE" in
   let copied_flash = ref 0 in
+  let ipc_mu = Mutex.create () in
+  let cmd_queue : string Queue.t = Queue.create () in
+  let running = ref true in
   let last_snap = ref (send_and_recv fd "GET_STATE") in
-  let frame_cnt = ref 0 in
+  let enqueue_cmd c =
+    Mutex.lock ipc_mu;
+    Queue.add c cmd_queue;
+    Mutex.unlock ipc_mu
+  in
+  let _ipc_thread =
+    Thread.create
+      (fun () ->
+        while !running do
+          Mutex.lock ipc_mu;
+          let cmds =
+            let acc = ref [] in
+            while not (Queue.is_empty cmd_queue) do
+              acc := Queue.take cmd_queue :: !acc
+            done;
+            List.rev !acc
+          in
+          Mutex.unlock ipc_mu;
+          let to_send = if cmds = [] then [ "GET_STATE" ] else cmds in
+          List.iter
+            (fun cmd ->
+              try
+                let fresh = send_and_recv fd cmd in
+                Mutex.lock ipc_mu;
+                last_snap := fresh;
+                Mutex.unlock ipc_mu
+              with _ -> ())
+            to_send;
+          if cmds = [] && !running then Unix.sleepf 0.1
+        done)
+      ()
+  in
   let swarm_scroll = ref 0 in
   let matrix_scroll = ref 0 in
   let peer_scroll = ref 0 in
@@ -172,15 +205,15 @@ let () =
         console_open := true;
         ignore (get_char_pressed ())
       end else if is_key_pressed Key.Space then
-        pending_cmd := "PAUSE"
+        enqueue_cmd "PAUSE"
       else if is_key_pressed Key.X || is_key_pressed Key.Delete || is_key_pressed Key.Backspace then
-        pending_cmd := "REMOVE"
+        enqueue_cmd "REMOVE"
       else if is_key_pressed Key.Down then
-        pending_cmd := "NEXT"
+        enqueue_cmd "NEXT"
       else if is_key_pressed Key.Up then
-        pending_cmd := "PREV"
+        enqueue_cmd "PREV"
       else if is_key_pressed Key.E then
-        pending_cmd := "ENC_CYCLE"
+        enqueue_cmd "ENC_CYCLE"
     end else begin
       if is_key_pressed Key.Escape then console_open := false;
       let mod_down =
@@ -200,44 +233,38 @@ let () =
       if is_key_pressed Key.Enter && String.length !console_buf > 0 then begin
         let raw = String.trim !console_buf in
         (match String.split_on_char ' ' raw with
-        | [ "pause" ] -> pending_cmd := "PAUSE"
+        | [ "pause" ] -> enqueue_cmd "PAUSE"
 
-        | [ "remove" ] | [ "rm" ] -> pending_cmd := "REMOVE"
-        | [ "port"; p ] -> pending_cmd := "PORT " ^ p
-        | [ "ban"; ip ] -> pending_cmd := "BAN " ^ ip
-        | [ "blocklist"; "clear" ] -> pending_cmd := "BLOCKLIST CLEAR"
-        | [ "blocklist"; "replace"; path ] -> pending_cmd := "BLOCKLIST REPLACE " ^ path
-        | [ "blocklist"; path ] -> pending_cmd := "BLOCKLIST " ^ path
-        | [ "seq"; "on" ] -> pending_cmd := "SEQ ON"
-        | [ "seq"; "off" ] -> pending_cmd := "SEQ OFF"
-        | [ "proxy"; "off" ] -> pending_cmd := "PROXY OFF"
-        | [ "proxy"; h; p ] -> pending_cmd := Printf.sprintf "PROXY %s %s" h p
-        | [ "proxy"; h; p; u; pw ] -> pending_cmd := Printf.sprintf "PROXY %s %s %s %s" h p u pw
-        | [ "create"; src; out; trk ] -> pending_cmd := Printf.sprintf "CREATE %s %s %s" src out trk
-        | [ "rss"; url; pat ] -> pending_cmd := Printf.sprintf "RSS %s %s" url pat
-        | [ "limit"; d; u ] -> pending_cmd := Printf.sprintf "LIMIT %s %s" d u
+        | [ "remove" ] | [ "rm" ] -> enqueue_cmd "REMOVE"
+        | [ "port"; p ] -> enqueue_cmd ("PORT " ^ p)
+        | [ "ban"; ip ] -> enqueue_cmd ("BAN " ^ ip)
+        | [ "blocklist"; "clear" ] -> enqueue_cmd "BLOCKLIST CLEAR"
+        | [ "blocklist"; "replace"; path ] -> enqueue_cmd ("BLOCKLIST REPLACE " ^ path)
+        | [ "blocklist"; path ] -> enqueue_cmd ("BLOCKLIST " ^ path)
+        | [ "seq"; "on" ] -> enqueue_cmd "SEQ ON"
+        | [ "seq"; "off" ] -> enqueue_cmd "SEQ OFF"
+        | [ "proxy"; "off" ] -> enqueue_cmd "PROXY OFF"
+        | [ "proxy"; h; p ] -> enqueue_cmd (Printf.sprintf "PROXY %s %s" h p)
+        | [ "proxy"; h; p; u; pw ] -> enqueue_cmd (Printf.sprintf "PROXY %s %s %s %s" h p u pw)
+        | [ "create"; src; out; trk ] -> enqueue_cmd (Printf.sprintf "CREATE %s %s %s" src out trk)
+        | [ "rss"; url; pat ] -> enqueue_cmd (Printf.sprintf "RSS %s %s" url pat)
+        | [ "limit"; d; u ] -> enqueue_cmd (Printf.sprintf "LIMIT %s %s" d u)
 
-        | ("dir" | "cd") :: rest -> pending_cmd := "DIR " ^ String.concat " " rest
-        | "load" :: rest -> pending_cmd := "LOAD " ^ String.concat " " rest
-        | "magnet" :: rest -> pending_cmd := "MAGNET " ^ String.concat " " rest
-        | _ when String.starts_with ~prefix:"magnet:?" raw -> pending_cmd := "MAGNET " ^ raw
+        | ("dir" | "cd") :: rest -> enqueue_cmd ("DIR " ^ String.concat " " rest)
+        | "load" :: rest -> enqueue_cmd ("LOAD " ^ String.concat " " rest)
+        | "magnet" :: rest -> enqueue_cmd ("MAGNET " ^ String.concat " " rest)
+        | _ when String.starts_with ~prefix:"magnet:?" raw -> enqueue_cmd ("MAGNET " ^ raw)
         | _ -> ());
         console_buf := "";
         console_open := false
       end
     end;
 
-    incr frame_cnt;
     let snap =
-      if !pending_cmd <> "GET_STATE" || !frame_cnt mod 6 = 0 then begin
-        let cmd = !pending_cmd in
-        pending_cmd := "GET_STATE";
-        try
-          let fresh = send_and_recv fd cmd in
-          last_snap := fresh;
-          fresh
-        with _ -> !last_snap
-      end else !last_snap
+      Mutex.lock ipc_mu;
+      let s = !last_snap in
+      Mutex.unlock ipc_mu;
+      s
     in
 
     if not !console_open && is_key_pressed Key.Y then begin
@@ -436,5 +463,6 @@ let () =
     end_drawing ()
   done;
 
-  Unix.close fd;
+  running := false;
+  (try Unix.close fd with _ -> ());
   close_window ()

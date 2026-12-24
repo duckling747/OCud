@@ -1,4 +1,4 @@
 (executable
  (name main)
  (public_name torrent-hud)
- (libraries torrent_core raylib unix))
+ (libraries torrent_core raylib unix threads))

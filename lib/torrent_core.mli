@@ -24,7 +24,7 @@ module Engine : sig
   type t
 
   val create : download_dir:Eio.Fs.dir_ty Eio.Path.t -> t
-  val load_torrent_async : ?allow_private:bool -> sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> Eio.Fs.dir_ty Eio.Path.t -> unit
+  val load_torrent_async : ?allow_private:bool -> ?enable_dht:bool -> sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> Eio.Fs.dir_ty Eio.Path.t -> unit
   val restore_session : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> unit
   val add_magnet_async : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> t -> string -> unit
   val select_next : t -> int -> unit

@@ -295,11 +295,11 @@ let connect ~sw ~net ~clock ~host ~port =
           }
         in
         let rec syn_handshake tries =
-          if tries > 3 then Error "uTP SYN timeout"
+          if tries > 2 then Error "uTP SYN timeout"
           else begin
             send_utp st St_syn ~conn_id:conn_id_recv ~seq_nr:1 ~ack_nr:0 "";
             try
-              match pump_once st ~timeout:0.55 with
+              match pump_once st ~timeout:0.45 with
               | Some h when h.ptype = St_state && h.ack_nr = 1 ->
                   st.ack_nr <- h.seq_nr;
                   Ok (Eio.Resource.T (st, flow_ops))
