@@ -112,9 +112,14 @@ module Blocklist = struct
   let is_blocked_ip t ip_str =
     let clean =
       let s = String.trim ip_str in
-      if String.length s >= 2 && s.[0] = '[' && s.[String.length s - 1] = ']' then
-        String.sub s 1 (String.length s - 2)
-      else s
+      let unbracket =
+        if String.length s >= 2 && s.[0] = '[' && s.[String.length s - 1] = ']' then
+          String.sub s 1 (String.length s - 2)
+        else s
+      in
+      match String.index_opt unbracket '%' with
+      | Some z -> String.sub unbracket 0 z
+      | None -> unbracket
     in
     match Ipaddr.of_string clean with
     | Error _ -> false
@@ -152,6 +157,9 @@ module Blocklist = struct
              "fc00::/7";
              "fe80::/10";
              "ff00::/8";
+             "::/96";
+             "64:ff9b::/96";
+             "2002::/16";
            ])
     in
     bl
@@ -159,9 +167,18 @@ module Blocklist = struct
   let is_private_or_loopback_ip ip_str = is_blocked_ip private_ranges ip_str
 
   let is_blocked_endpoint t endpoint =
-    match String.rindex_opt endpoint ':' with
-    | None -> is_blocked_ip t endpoint
-    | Some idx -> is_blocked_ip t (String.sub endpoint 0 idx)
+    let s = String.trim endpoint in
+    if String.length s > 0 && s.[0] = '[' then
+      match String.index_opt s ']' with
+      | Some idx -> is_blocked_ip t (String.sub s 1 (idx - 1))
+      | None -> false
+    else
+      match Ipaddr.of_string s with
+      | Ok _ -> is_blocked_ip t s
+      | Error _ -> (
+          match String.rindex_opt s ':' with
+          | None -> is_blocked_ip t s
+          | Some idx -> is_blocked_ip t (String.sub s 0 idx))
 end
 
 module Big768 = struct

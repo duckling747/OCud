@@ -47,7 +47,7 @@ module Engine = struct
 
   type t = {
     mutable download_dir : Eio.Fs.dir_ty Eio.Path.t;
-    peer_id : string;
+    mutable peer_id : string;
     mutable next_id : int;
     mutable swarms : swarm list;
     mutable selected_id : int option;
@@ -322,7 +322,7 @@ module Engine = struct
                                        if String.starts_with ~prefix:"udp://" url then
                                          ignore (Tracker.announce_udp ?proxy:t.proxy ~event:"completed" ~net ~clock ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ())
                                        else if String.starts_with ~prefix:"http://" url then
-                                         ignore (Tracker.announce_http ?proxy:t.proxy ~allow_private:true ~event:"completed" ~net ~clock ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ())
+                                         ignore (Tracker.announce_http ?proxy:t.proxy ~event:"completed" ~net ~clock ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ())
                                        else if String.starts_with ~prefix:"https://" url then
                                          ignore (Tracker.announce_https ?proxy:t.proxy ~event:"completed" ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ()))
                                      s.meta.trackers
@@ -364,7 +364,7 @@ module Engine = struct
                             Wire.send_msg ch Wire.Interested;
                             maybe_download ()
                         | Ok Wire.HaveNone -> peer_all := false
-                        | Ok (Wire.Extended { ext_id; payload }) when ext_id > 0 ->
+                        | Ok (Wire.Extended { ext_id; payload }) when ext_id > 0 && not s.meta.is_private ->
                             let pex_peers = Wire.parse_pex_payload payload in
                             if pex_peers <> [] then begin
                               let valid = List.filter (fun ep -> not (Security.Blocklist.is_blocked_endpoint t.blocklist ep)) pex_peers in
@@ -519,7 +519,7 @@ module Engine = struct
                     (if meta.trackers <> [] then meta.trackers
                      else [ "udp://tracker.opentrackr.org:1337/announce"; "udp://open.stealth.si:80/announce"; "udp://tracker.torrent.eu.org:451/announce" ]))
                 (fun () ->
-                  if enable_dht && t.proxy = None then begin
+                  if enable_dht && (not meta.is_private) && t.proxy = None then begin
                     let dht_peers = Dht.find_peers ~net ~clock ~announce_port:t.listen_port ~info_hash_raw:meta.info_hash_raw ~log:(fun msg -> push_log t (Printf.sprintf "#%d %s" id msg)) () in
                     push_log t (Printf.sprintf "#%d DHT finished: %d peers" id (List.length dht_peers));
                     add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"DHT/BEP5" dht_peers
@@ -551,7 +551,7 @@ module Engine = struct
                       | Ok addrs -> add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"TRK/REANN" addrs
                       | Error _ -> ())
                     trk_urls;
-                  if enable_dht && t.proxy = None && t.encryption_policy = Security.Require_encrypted then begin
+                  if enable_dht && (not meta.is_private) && t.proxy = None && t.encryption_policy = Security.Require_encrypted then begin
                     let more_dht = Dht.find_peers ~net ~clock ~announce_port:t.listen_port ~info_hash_raw:meta.info_hash_raw ~log:(fun _ -> ()) () in
                     add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"DHT/REANN" more_dht
                   end
@@ -841,7 +841,9 @@ module Engine = struct
     | Some s -> s.paused <- not s.paused; s.status_msg <- (if s.paused then "PAUSED" else "ACTIVE"); push_log t (Printf.sprintf "#%d %s" s.id s.status_msg)
 
   let handle_inbound_peer ~clock t ~remote_addr flow =
-    if Security.Blocklist.is_blocked_endpoint t.blocklist remote_addr then
+    if t.proxy <> None then
+      push_log t ("SEC: Dropped direct inbound peer while SOCKS5 proxy active: " ^ remote_addr)
+    else if Security.Blocklist.is_blocked_endpoint t.blocklist remote_addr then
       push_log t ("SEC: Dropped blocked inbound peer " ^ remote_addr)
     else
       let info_hashes = List.map (fun s -> s.meta.info_hash_raw) t.swarms in
@@ -881,19 +883,28 @@ module Engine = struct
                   List.iter (fun w -> Hashtbl.replace s.unchoked_uploaders w ()) winners;
                   if Hashtbl.mem s.unchoked_uploaders remote_addr then Wire.send_msg ch Wire.Unchoke
                   else Wire.send_msg ch Wire.Choke;
-                  let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]); ("v", Bencode.Bytes "OCud") ]) in
+                  let ext_m =
+                    if s.meta.is_private then [ ("ut_metadata", Bencode.Int 1L) ]
+                    else [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]
+                  in
+                  let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict ext_m); ("v", Bencode.Bytes "OCud") ]) in
                   Wire.send_msg ch (Wire.Extended { ext_id = 0; payload = ext_hs });
                   while not s.paused do
                     match Eio.Time.with_timeout_exn clock 20.0 (fun () -> Wire.read_msg ch) with
                     | Error _ -> failwith "inbound closed"
                     | Ok (Wire.Extended { ext_id = 0; _ }) ->
-                        let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]); ("v", Bencode.Bytes "OCud") ]) in
+                        let ext_m =
+                    if s.meta.is_private then [ ("ut_metadata", Bencode.Int 1L) ]
+                    else [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]
+                  in
+                  let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict ext_m); ("v", Bencode.Bytes "OCud") ]) in
                         Wire.send_msg ch (Wire.Extended { ext_id = 0; payload = ext_hs })
                     | Ok Wire.Interested ->
                         Hashtbl.replace s.unchoked_uploaders remote_addr ();
                         Wire.send_msg ch Wire.Unchoke
                     | Ok (Wire.Request { index; begin_off; length })
-                      when index >= 0 && index < Array.length s.piece_states
+                      when Hashtbl.mem s.unchoked_uploaders remote_addr
+                           && index >= 0 && index < Array.length s.piece_states
                            && s.piece_states.(index) = Verified
                            && length > 0 && length <= 32768 ->
                         let plen = Scheduler.piece_byte_size s.scheduler index in
@@ -901,7 +912,7 @@ module Engine = struct
                           let up_delay = Limiter.acquire_delay ~now:(Unix.gettimeofday ()) t.up_limiter ~bytes:length in
                           if up_delay > 0.0 then Eio.Time.sleep clock up_delay;
                           let t0 = Unix.gettimeofday () in
-                          match Storage.read_piece ~download_dir:t.download_dir ~files:s.meta.files ~file_name:s.meta.name ~piece_length:s.meta.piece_length ~piece_index:index ~byte_length:plen () with
+                          match Storage.read_piece ~download_dir:s.swarm_dir ~files:s.meta.files ~file_name:s.meta.name ~piece_length:s.meta.piece_length ~piece_index:index ~byte_length:plen () with
                           | Ok full_piece ->
                               let block = String.sub full_piece begin_off length in
                               Wire.send_msg ch (Wire.Piece { index; begin_off; block });
@@ -923,6 +934,8 @@ module Engine = struct
     push_log t (Printf.sprintf "QOS: Rate limits -> down=%d KB/s, up=%d KB/s (0=unlimited)" down_kbps up_kbps)
 
   let handle_dht_packet ~sw ~net ~clock t ~sender_ip ~sender_port raw =
+    if t.proxy <> None || Security.Blocklist.is_blocked_ip t.blocklist sender_ip then None
+    else
     Dht.handle_incoming_packet ~table:t.dht_table ~secret:t.dht_secret
       ~peers_for_hash:(fun ih ->
         match List.find_opt (fun s -> s.meta.info_hash_raw = ih) t.swarms with
@@ -984,11 +997,16 @@ module Engine = struct
         s.status_msg <- Printf.sprintf "RECHECKED (%d/%d)" !verified num_p;
         push_log t (Printf.sprintf "#%d Force recheck complete: %d/%d pieces valid on disk" s.id !verified num_p)
 
+  let regen_peer_id () =
+    let rnd = Mirage_crypto_rng.generate 6 in
+    "-OC0000-" ^ String.concat "" (List.init 6 (fun i -> Printf.sprintf "%02x" (Char.code rnd.[i])))
+
   let set_proxy t cfg =
     t.proxy <- cfg;
+    t.peer_id <- regen_peer_id ();
     match cfg with
-    | None -> push_log t "PROXY: Disabled (direct connections)"
-    | Some c -> push_log t (Printf.sprintf "PROXY: Enabled SOCKS5 %s:%d (remote DNS)" c.host c.port)
+    | None -> push_log t "PROXY: Disabled (direct connections; rotated peer_id)"
+    | Some c -> push_log t (Printf.sprintf "PROXY: Enabled SOCKS5 %s:%d (remote DNS; rotated peer_id; inbound/DHT blocked)" c.host c.port)
 
   let create_torrent_file t ~source_path ~out_torrent ~tracker =
     try
@@ -1005,16 +1023,37 @@ module Engine = struct
       let xml =
         Eio_unix.run_in_systhread (fun () ->
             let u = Uri.of_string rss_url in
+      let scheme = Option.value ~default:"" (Uri.scheme u) in
+      if scheme <> "http" && scheme <> "https" then failwith "SSRF blocked non-HTTP(S) RSS scheme";
       let h = Option.value ~default:"" (Uri.host u) in
-      if h = "" || String.lowercase_ascii h = "localhost" || Security.Blocklist.is_private_or_loopback_ip h then failwith ("SSRF blocked RSS host: " ^ h);
+      let port = match Uri.port u with Some pt -> pt | None -> if scheme = "https" then 443 else 80 in
+      if h = "" || String.lowercase_ascii h = "localhost" || Security.Blocklist.is_private_or_loopback_ip h then
+        failwith ("SSRF blocked RSS host: " ^ h);
       let extra =
         match t.proxy with
         | Some px ->
             let auth_args = match px.auth with Socks5.No_auth -> [] | Socks5.User_pass { username; password } -> [ "--proxy-user"; username ^ ":" ^ password ] in
             [ "--socks5-hostname"; Printf.sprintf "%s:%d" px.host px.port ] @ auth_args
-        | None -> []
+        | None ->
+            let infos = Unix.getaddrinfo h (string_of_int port) [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ] in
+            let ips =
+              List.filter_map
+                (fun ai ->
+                  match ai.Unix.ai_addr with
+                  | Unix.ADDR_INET (ia, _) -> Some (Unix.string_of_inet_addr ia)
+                  | _ -> None)
+                infos
+            in
+            if ips = [] then failwith ("RSS DNS resolution failed: " ^ h);
+            List.iter
+              (fun ip ->
+                if Security.Blocklist.is_private_or_loopback_ip ip || Security.Blocklist.is_blocked_ip t.blocklist ip then
+                  failwith ("SSRF DNS-rebinding blocked RSS IP: " ^ ip))
+              ips;
+            let pinned_ip = List.hd ips in
+            [ "--resolve"; Printf.sprintf "%s:%d:%s" h port pinned_ip ]
       in
-      let args = Array.of_list ([ "/usr/bin/curl"; "-fsS"; "--proto"; "=http,https"; "--max-redirs"; "0"; "--max-time"; "8" ] @ extra @ [ "--"; rss_url ]) in
+      let args = Array.of_list ([ "/usr/bin/curl"; "-fsS"; "--proto"; "=http,https"; "--max-redirs"; "0"; "--max-filesize"; "2097152"; "--max-time"; "8" ] @ extra @ [ "--"; rss_url ]) in
       let ic = Unix.open_process_args_in "/usr/bin/curl" args in
             Fun.protect ~finally:(fun () -> ignore (Unix.close_process_in ic)) (fun () -> In_channel.input_all ic))
       in

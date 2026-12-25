@@ -149,7 +149,7 @@ let () =
   let fd =
     try connect_daemon ()
     with Unix.Unix_error _ ->
-      prerr_endline "Error: Could not connect to /tmp/torrentd.sock. Start `dune exec torrentd` first!";
+      Printf.eprintf "Error: Could not connect to %s. Start `dune exec torrentd` first!\n%!" socket_path;
       exit 1
   in
   set_config_flags ConfigFlags.window_resizable;

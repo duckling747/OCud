@@ -260,7 +260,7 @@ let try_mse_handshake ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
         (* Synchronize on ENCRYPT(VC) across unencrypted PadB bytes without advancing dec_state *)
         let expected_vc = Security.Crypto.peek_decrypt_keystream8 cp in
         let rec sync_vc attempts =
-          if attempts > 4096 then Error "MSE VC sync failed (peer likely plaintext-only)"
+          if attempts > 512 then Error "MSE VC sync failed (peer likely plaintext-only)"
           else begin
             Eio.Buf_read.ensure br 8;
             let peek8 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 8) in
@@ -329,7 +329,7 @@ let accept_mse_inbound_multi ?(rc4_only = false) ~info_hashes ~peer_id ~send_raw
     | Ok s -> (
         let expected_req1 = sha1_raw ("req1" ^ s) in
         let rec sync_req1 attempts =
-          if attempts > 4096 then Error "MSE req1 hash mismatch"
+          if attempts > 512 then Error "MSE req1 hash mismatch"
           else begin
             Eio.Buf_read.ensure br 20;
             let peek20 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 20) in
@@ -359,6 +359,9 @@ let accept_mse_inbound_multi ?(rc4_only = false) ~info_hashes ~peer_id ~send_raw
           | Some info_hash_raw ->
           let cp = Security.Crypto.derive_ciphers ~role:Responder ~shared_secret:s ~info_hash_raw in
           let enc_hdr = Security.Crypto.decrypt cp (Eio.Buf_read.take 16 br) in
+          if not (Eqaf.equal (String.sub enc_hdr 0 8) "\x00\x00\x00\x00\x00\x00\x00\x00") then
+            Error "MSE VC verification constant mismatch"
+          else
           let cs = Cstruct.of_string enc_hdr in
           let crypto_provide = Cstruct.BE.get_uint32 cs 8 in
           let pad_c_len = Cstruct.BE.get_uint16 cs 12 in
@@ -378,8 +381,10 @@ let accept_mse_inbound_multi ?(rc4_only = false) ~info_hashes ~peer_id ~send_raw
             let client_hs =
               if String.length ia >= 68 then String.sub ia 0 68
               else
-                let raw_hs = Eio.Buf_read.take 68 br in
-                if use_rc4 then Security.Crypto.decrypt cp raw_hs else raw_hs
+                let rem = 68 - String.length ia in
+                let raw_hs = Eio.Buf_read.take rem br in
+                let dec_rem = if use_rc4 then Security.Crypto.decrypt cp raw_hs else raw_hs in
+                ia ^ dec_rem
             in
             let reply_hs = build_handshake ~info_hash_raw ~peer_id in
             send_raw (if use_rc4 then Security.Crypto.encrypt cp reply_hs else reply_hs);

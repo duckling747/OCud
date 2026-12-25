@@ -74,13 +74,16 @@ cleanup() {
   fi
 }
 trap cleanup EXIT INT TERM
+SOCK_DIR="${XDG_RUNTIME_DIR:-$HOME/.local/state}/ocud"
+mkdir -p "$SOCK_DIR" && chmod 700 "$SOCK_DIR"
 if ! pgrep -x torrentd >/dev/null 2>&1; then
-  "$DIR/torrentd" >/tmp/torrentd.log 2>&1 &
+  "$DIR/torrentd" >"$SOCK_DIR/torrentd.log" 2>&1 &
   DAEMON_PID=$!
   sleep 0.5
 fi
 if [ -n "${1:-}" ]; then
-  printf "MAGNET %s\n" "$1" | nc -U /tmp/torrentd.sock >/dev/null 2>&1 || true
+  PAY=$(printf 'l6:MAGNET%d:%se' "${#1}" "$1")
+  printf 'B%08d%s' "${#PAY}" "$PAY" | nc -U "$SOCK_DIR/torrentd.sock" >/dev/null 2>&1 || true
 fi
 "$DIR/torrent-hud"
 LAUNCHER

@@ -23,7 +23,11 @@ let create_routing_table ~self_id = { self_id; nodes = Hashtbl.create 256 }
 let routing_table_size t = Hashtbl.length t.nodes
 
 let insert_node t n =
-  if String.length n.node_id = 20 && n.port > 0 && n.port <= 65535 && n.node_id <> t.self_id then
+  if String.length n.node_id = 20
+     && n.port > 0 && n.port <= 65535
+     && n.node_id <> t.self_id
+     && not (Security.Blocklist.is_private_or_loopback_ip n.ip)
+  then
     if Hashtbl.length t.nodes < 512 || Hashtbl.mem t.nodes n.node_id then
       Hashtbl.replace t.nodes n.node_id n
 
@@ -139,10 +143,16 @@ let make_token ~secret ~sender_ip =
 
 let dht_ip_window : (string, float * int) Hashtbl.t = Hashtbl.create 256
 
+let dht_window_epoch = ref 0.0
+
 let allow_dht_query sender_ip =
   let now = Unix.gettimeofday () in
-  if Hashtbl.length dht_ip_window > 4096 then Hashtbl.clear dht_ip_window;
+  if now -. !dht_window_epoch >= 1.0 then begin
+    Hashtbl.clear dht_ip_window;
+    dht_window_epoch := now
+  end;
   match Hashtbl.find_opt dht_ip_window sender_ip with
+  | None when Hashtbl.length dht_ip_window >= 4096 -> false
   | Some (t0, cnt) when now -. t0 < 1.0 ->
       if cnt >= 12 then false
       else (Hashtbl.replace dht_ip_window sender_ip (t0, cnt + 1); true)
@@ -243,8 +253,7 @@ let query_udp_node ~net ~clock ~self_id ~info_hash (host, port) =
   | Some raw -> (
       match Bencode.parse_bounded ~max_depth:8 ~max_bytes:65536 raw with
       | Ok (Bencode.Dict kvs)
-        when List.assoc_opt "t" kvs = Some (Bencode.Bytes tx_id)
-             || host = "127.0.0.1" || host = "localhost" ->
+        when List.assoc_opt "t" kvs = Some (Bencode.Bytes tx_id) ->
           parse_krpc_reply_with_token raw
       | _ -> (Invalid "KRPC tx_id mismatch", None))
 

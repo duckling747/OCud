@@ -67,7 +67,7 @@ let load_security_state ~download_dir =
           | Some (Bencode.List xs) -> List.filter_map (function Bencode.Bytes r -> Some r | _ -> None) xs
           | _ -> []
         in
-        let port = match List.assoc_opt "listen_port" kvs with Some (Bencode.Int p) -> Int64.to_int p | _ -> 60006 in
+        let port = match List.assoc_opt "listen_port" kvs with Some (Bencode.Int p) when p >= 1024L && p <= 65535L -> Int64.to_int p | _ -> 60006 in
         Some (policy, rules, port)
     | _ -> None
   with _ -> None

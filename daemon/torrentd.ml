@@ -25,10 +25,46 @@ let active_inbound_by_ip : (string, int) Hashtbl.t = Hashtbl.create 64
 let max_inbound_total = 64
 let max_inbound_per_ip = 2
 
-let extract_ip remote_addr =
-  match String.rindex_opt remote_addr ':' with
-  | Some i -> String.sub remote_addr 0 i
-  | None -> remote_addr
+let rec ensure_private_dir p =
+  if p <> "" && p <> "/" && p <> "." && not (Sys.file_exists p) then begin
+    ensure_private_dir (Filename.dirname p);
+    try
+      Unix.mkdir p 0o700;
+      Unix.chmod p 0o700
+    with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+  end
+
+let normalize_ip addr =
+  let s =
+    if String.starts_with ~prefix:"utp:" addr then String.sub addr 4 (String.length addr - 4)
+    else addr
+  in
+  if String.length s > 0 && s.[0] = '[' then
+    match String.index_opt s ']' with
+    | Some i -> String.sub s 1 (i - 1)
+    | None -> s
+  else
+    match String.rindex_opt s ':' with
+    | Some i -> String.sub s 0 i
+    | None -> s
+
+let accept_inbound_guarded ~clock engine ~remote_addr flow =
+  let ip = normalize_ip remote_addr in
+  let ip_cnt = Option.value ~default:0 (Hashtbl.find_opt active_inbound_by_ip ip) in
+  if !active_inbound_total >= max_inbound_total || ip_cnt >= max_inbound_per_ip then
+    (try Eio.Flow.shutdown flow `All with _ -> ())
+  else begin
+    incr active_inbound_total;
+    Hashtbl.replace active_inbound_by_ip ip (ip_cnt + 1);
+    Fun.protect
+      ~finally:(fun () ->
+        decr active_inbound_total;
+        let cur = Option.value ~default:1 (Hashtbl.find_opt active_inbound_by_ip ip) in
+        if cur <= 1 then Hashtbl.remove active_inbound_by_ip ip
+        else Hashtbl.replace active_inbound_by_ip ip (cur - 1);
+        (try Eio.Flow.shutdown flow `All with _ -> ()))
+      (fun () -> Engine.handle_inbound_peer ~clock engine ~remote_addr flow)
+  end
 
 let start_peer_listener ~sw ~env engine port =
   try
@@ -43,22 +79,7 @@ let start_peer_listener ~sw ~env engine port =
             ~on_error:(fun _ -> ())
             (fun flow addr ->
               let remote_addr = Format.asprintf "%a" Eio.Net.Sockaddr.pp addr in
-              let ip = extract_ip remote_addr in
-              let ip_cnt = Option.value ~default:0 (Hashtbl.find_opt active_inbound_by_ip ip) in
-              if !active_inbound_total >= max_inbound_total || ip_cnt >= max_inbound_per_ip then
-                Eio.Flow.close flow
-              else begin
-                incr active_inbound_total;
-                Hashtbl.replace active_inbound_by_ip ip (ip_cnt + 1);
-                Fun.protect
-                  ~finally:(fun () ->
-                    decr active_inbound_total;
-                    let cur = Option.value ~default:1 (Hashtbl.find_opt active_inbound_by_ip ip) in
-                    if cur <= 1 then Hashtbl.remove active_inbound_by_ip ip
-                    else Hashtbl.replace active_inbound_by_ip ip (cur - 1))
-                  (fun () ->
-                    Engine.handle_inbound_peer ~clock:(Eio.Stdenv.clock env) engine ~remote_addr flow)
-              end)
+              accept_inbound_guarded ~clock:(Eio.Stdenv.clock env) engine ~remote_addr flow)
         done)
   with exn -> Printf.eprintf "[torrentd] Peer port %d bind note: %s\n%!" port (Printexc.to_string exn)
 
@@ -67,11 +88,17 @@ let handle_client ~sw ~env ~dl_path_str engine flow _addr =
   try
     while true do
       let tokens =
-        let peek1 = Eio.Buf_read.peek reader in
-        if Cstruct.length peek1 > 0 && Cstruct.get_char peek1 0 = 'B' then begin
+        let peek9 = Eio.Buf_read.peek reader in
+        let is_framed =
+          Cstruct.length peek9 >= 9
+          && Cstruct.get_char peek9 0 = 'B'
+          && (let len_hdr = Cstruct.to_string ~off:1 ~len:8 peek9 in
+              String.for_all (fun c -> c >= '0' && c <= '9') len_hdr)
+        in
+        if is_framed then begin
           ignore (Eio.Buf_read.take 1 reader);
           let len_s = Eio.Buf_read.take 8 reader in
-          match int_of_string_opt (String.trim len_s) with
+          match int_of_string_opt len_s with
           | Some n when n > 0 && n <= 65536 -> (
               match Ipc.decode_framed_cmd (Eio.Buf_read.take n reader) with
               | Ok xs -> xs
@@ -128,13 +155,7 @@ let handle_client ~sw ~env ~dl_path_str engine flow _addr =
                   (String.sub raw_dir 2 (String.length raw_dir - 2))
               else raw_dir
             in
-            let rec mk p =
-              if p <> "" && p <> "/" && not (Sys.file_exists p) then (
-                mk (Filename.dirname p);
-                try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
-            in
-            mk expanded;
-            (try Unix.chmod expanded 0o700 with _ -> ());
+            ensure_private_dir expanded;
             Engine.set_download_dir engine Eio.Path.(env#fs / expanded) expanded
           end
       | [ "PROXY"; "OFF" ] -> Engine.set_proxy engine None
@@ -210,7 +231,7 @@ let () =
 
   start_peer_listener ~sw ~env engine (Engine.listen_port engine);
   (try
-     let dht_sock = Eio.Net.datagram_socket ~sw env#net (`Udp (Eio.Net.Ipaddr.V4.any, Engine.listen_port engine)) in
+     let dht_sock = Eio.Net.datagram_socket ~sw env#net (`Udp (Eio.Net.Ipaddr.V6.any, Engine.listen_port engine)) in
      Eio.Fiber.fork ~sw (fun () ->
          let buf = Cstruct.create 4096 in
          while true do
@@ -228,7 +249,7 @@ let () =
                      match Utp.accept ~sw ~net:env#net ~clock:env#clock ~client_addr:sender ~syn_header:syn_h with
                      | Ok flow ->
                          let remote_addr = Printf.sprintf "utp:%s:%d" sender_ip sender_port in
-                         Engine.handle_inbound_peer ~clock:env#clock engine ~remote_addr flow
+                         accept_inbound_guarded ~clock:env#clock engine ~remote_addr flow
                      | Error _ -> ())
              | _ -> (
                  match Engine.handle_dht_packet ~sw ~net:env#net ~clock:env#clock engine ~sender_ip ~sender_port raw with

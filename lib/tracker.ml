@@ -2,10 +2,29 @@ let is_forbidden_tracker ~allow_private host =
   (not allow_private)
   && (String.lowercase_ascii host = "localhost" || Security.Blocklist.is_private_or_loopback_ip host)
 
+let has_crlf s =
+  String.exists (fun c -> c = '\r' || c = '\n' || c = '\x00') s
+
+let format_host_header host port =
+  if String.contains host ':' && not (String.starts_with ~prefix:"[" host) then
+    Printf.sprintf "[%s]:%d" host port
+  else
+    Printf.sprintf "%s:%d" host port
+
+let format_curl_resolve host port ip =
+  if String.contains ip ':' && not (String.starts_with ~prefix:"[" ip) then
+    Printf.sprintf "%s:%d:[%s]" host port ip
+  else
+    Printf.sprintf "%s:%d:%s" host port ip
+
 let sockaddr_ip addr =
   let s = Fmt.str "%a" Eio.Net.Sockaddr.pp addr in
-  match String.rindex_opt s ':' with Some i -> String.sub s 0 i | None -> s
-
+  if String.starts_with ~prefix:"[" s then
+    match String.index_opt s ']' with
+    | Some i -> String.sub s 1 (i - 1)
+    | None -> s
+  else
+    match String.rindex_opt s ':' with Some i -> String.sub s 0 i | None -> s
 
 let pct_encode_raw s =
   let buf = Buffer.create (String.length s * 3) in
@@ -43,7 +62,9 @@ let extract_peers_from_dict kvs =
           (function
             | Bencode.Dict p -> (
                 match (List.assoc_opt "ip" p, List.assoc_opt "port" p) with
-                | Some (Bencode.Bytes ip), Some (Bencode.Int port) -> Some (Printf.sprintf "%s:%Ld" ip port)
+                | Some (Bencode.Bytes ip), Some (Bencode.Int port)
+                  when port > 0L && port <= 65535L && not (has_crlf ip) ->
+                    Some (Printf.sprintf "%s:%Ld" ip port)
                 | _ -> None)
             | _ -> None)
           items
@@ -60,8 +81,8 @@ let build_http_request ?(event = "started") ~host ~port ~path ~info_hash_raw ~pe
     Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1&numwant=50%s"
       base_path sep (pct_encode_raw info_hash_raw) (pct_encode_raw peer_id) left ev_part
   in
-  Printf.sprintf "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: torrent-ml/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    query host port
+  Printf.sprintf "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: torrent-ml/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    query (format_host_header host port)
 
 let parse_bencode_body body =
   match Bencode.parse_bounded ~max_depth:8 ~max_bytes:524288 body with
@@ -72,6 +93,32 @@ let parse_bencode_body body =
       | _ -> Ok (extract_peers_from_dict kvs))
   | Ok _ -> Error "Unexpected tracker bencode root"
 
+let decode_chunked br ~max_bytes =
+  let buf = Buffer.create 4096 in
+  let rec loop () =
+    let line = Eio.Buf_read.line br |> String.trim in
+    let hex_part = match String.index_opt line ';' with Some i -> String.sub line 0 i | None -> line in
+    let chunk_len =
+      try int_of_string ("0x" ^ String.trim hex_part)
+      with _ -> failwith "Invalid chunk size"
+    in
+    if chunk_len < 0 || Buffer.length buf + chunk_len > max_bytes then
+      failwith "Chunked response exceeds size limit"
+    else if chunk_len = 0 then (
+      let rec drain_trailers n =
+        if n > 32 then failwith "Too many chunk trailers";
+        let t = Eio.Buf_read.line br |> String.trim in
+        if t <> "" then drain_trailers (n + 1)
+      in
+      drain_trailers 0;
+      Buffer.contents buf)
+    else (
+      Buffer.add_string buf (Eio.Buf_read.take chunk_len br);
+      let crlf = Eio.Buf_read.line br in
+      if String.trim crlf <> "" then failwith "Malformed chunk terminator";
+      loop ())
+  in
+  loop ()
 let parse_http_response resp =
   let rec find i =
     if i + 3 >= String.length resp then None
@@ -85,11 +132,12 @@ let parse_http_response resp =
 let read_http_stream ~clock flow =
   try
     Eio.Time.with_timeout_exn clock 4.0 (fun () ->
-        let br = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
+        let br = Eio.Buf_read.of_flow ~max_size:600000 flow in
         let status_line = Eio.Buf_read.line br |> String.trim in
-        let rec read_headers content_len =
+        let rec read_headers count content_len chunked =
+          if count > 64 then failwith "Too many HTTP headers";
           let line = Eio.Buf_read.line br |> String.trim in
-          if line = "" then content_len
+          if line = "" then (content_len, chunked)
           else
             let lower = String.lowercase_ascii line in
             let next_len =
@@ -97,15 +145,27 @@ let read_http_stream ~clock flow =
                 int_of_string_opt (String.sub lower 15 (String.length lower - 15) |> String.trim)
               else content_len
             in
-            read_headers next_len
+            let next_chunked =
+              if String.starts_with ~prefix:"transfer-encoding:" lower && String.contains lower 'c' then
+                let v = String.sub lower 18 (String.length lower - 18) |> String.trim in
+                chunked || v = "chunked"
+              else chunked
+            in
+            read_headers (count + 1) next_len next_chunked
         in
-        let content_len = read_headers None in
-        if not (String.starts_with ~prefix:"HTTP/1.1 200" status_line || String.starts_with ~prefix:"HTTP/1.0 200" status_line) then Error ("HTTP status: " ^ status_line)
+        let content_len, chunked = read_headers 0 None false in
+        if not (String.starts_with ~prefix:"HTTP/1.1 200" status_line || String.starts_with ~prefix:"HTTP/1.0 200" status_line) then
+          Error ("HTTP status: " ^ status_line)
         else
           let body =
-            match content_len with
-            | Some n when n >= 0 && n <= 524288 -> Eio.Buf_read.take n br
-            | _ -> Eio.Buf_read.take_all br
+            if chunked then decode_chunked br ~max_bytes:524288
+            else
+              match content_len with
+              | Some n when n >= 0 && n <= 524288 -> Eio.Buf_read.take n br
+              | Some _ -> failwith "Tracker Content-Length exceeds 512KB"
+              | None ->
+                  let raw = Eio.Buf_read.take_all br in
+                  if String.length raw > 524288 then failwith "Tracker body exceeds 512KB" else raw
           in
           parse_bencode_body body)
   with
@@ -113,7 +173,7 @@ let read_http_stream ~clock flow =
   | exn -> Error ("[READ] " ^ Printexc.to_string exn)
 
 let race_addrs ~clock fn addrs =
-  let errs = ref ([]) in
+  let errs = ref [] in
   let tasks =
     List.mapi
       (fun idx addr () ->
@@ -146,13 +206,15 @@ let dial_via_socks5 ~sw ~net ~clock (px : Socks5.proxy_config) ~dest_host ~dest_
 
 let announce_http ?proxy ?(allow_private = false) ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
   let uri = Uri.of_string url in
-  match Uri.host uri with
-  | None -> Error "HTTP tracker missing host"
-  | Some host ->
+  match (Uri.scheme uri, Uri.host uri) with
+  | Some "http", Some host -> begin
       let port = match Uri.port uri with Some p -> p | None -> 80 in
-      let req = build_http_request ~event ~host ~port ~path:(Uri.path uri) ~info_hash_raw ~peer_id ~left () in
-      if is_forbidden_tracker ~allow_private host then Error ("[SSRF] blocked host " ^ host)
+      let path = Uri.path uri in
+      if has_crlf host || has_crlf path || port <= 0 || port > 65535 then
+        Error "Invalid HTTP tracker URL characters or port"
+      else if is_forbidden_tracker ~allow_private host then Error ("[SSRF] blocked host " ^ host)
       else
+        let req = build_http_request ~event ~host ~port ~path ~info_hash_raw ~peer_id ~left () in
         match proxy with
         | Some px -> (
             try
@@ -166,8 +228,8 @@ let announce_http ?proxy ?(allow_private = false) ?(event = "started") ~net ~clo
               try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host)
               with _ -> []
             in
-            let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private (sockaddr_ip a))) addrs in
-            if addrs = [] then Error ("[SSRF/DNS] blocked or failed for " ^ host)
+            if addrs = [] || List.exists (fun a -> is_forbidden_tracker ~allow_private (sockaddr_ip a)) addrs then
+              Error ("[SSRF/DNS] blocked or failed for " ^ host)
             else
               race_addrs ~clock
                 (fun addr ->
@@ -183,7 +245,8 @@ let announce_http ?proxy ?(allow_private = false) ?(event = "started") ~net ~clo
                   | Error e -> Error e
                   | Ok flow -> Eio.Flow.copy_string req flow; read_http_stream ~clock flow)
                 addrs
-
+    end
+  | _ -> Error "HTTP tracker requires http:// scheme and host"
 let rand_int32 () = Cstruct.BE.get_uint32 (Cstruct.of_string (Mirage_crypto_rng.generate 4)) 0
 
 let announce_udp ?proxy ?(allow_private = false) ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
@@ -191,13 +254,13 @@ let announce_udp ?proxy ?(allow_private = false) ?(event = "started") ~net ~cloc
   else
   let uri = Uri.of_string url in
   match (Uri.host uri, Uri.port uri) with
-  | Some host, Some port ->
+  | Some host, Some port when port > 0 && port <= 65535 ->
       let addrs =
         try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host)
         with _ -> []
       in
-      let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private (sockaddr_ip a))) addrs in
-      if is_forbidden_tracker ~allow_private host || addrs = [] then Error ("[UDP SSRF/DNS] blocked or failed for " ^ host)
+      if is_forbidden_tracker ~allow_private host || addrs = [] || List.exists (fun a -> is_forbidden_tracker ~allow_private (sockaddr_ip a)) addrs then
+        Error ("[UDP SSRF/DNS] blocked or failed for " ^ host)
       else
         race_addrs ~clock
           (function
@@ -215,8 +278,9 @@ let announce_udp ?proxy ?(allow_private = false) ?(event = "started") ~net ~cloc
                       Cstruct.BE.set_uint32 conn_req 12 tx_id;
                       Eio.Net.send sock ~dst:target_addr [ conn_req ];
                       let conn_resp = Cstruct.create 64 in
-                      let _sender, len = Eio.Net.recv sock conn_resp in
-                      if len < 16 then Error "Short UDP connect response"
+                      let sender, len = Eio.Net.recv sock conn_resp in
+                      if sender <> target_addr then Error "UDP connect source mismatch"
+                      else if len < 16 then Error "Short UDP connect response"
                       else
                         let action = Cstruct.BE.get_uint32 conn_resp 0 in
                         let rx_tx = Cstruct.BE.get_uint32 conn_resp 4 in
@@ -241,8 +305,9 @@ let announce_udp ?proxy ?(allow_private = false) ?(event = "started") ~net ~cloc
                           Cstruct.BE.set_uint16 ann_req 96 60006;
                           Eio.Net.send sock ~dst:target_addr [ ann_req ];
                           let ann_resp = Cstruct.create 4096 in
-                          let _sender2, alen = Eio.Net.recv sock ann_resp in
-                          if alen < 20 then Error "Short UDP announce response"
+                          let sender2, alen = Eio.Net.recv sock ann_resp in
+                          if sender2 <> target_addr then Error "UDP announce source mismatch"
+                          else if alen < 20 then Error "Short UDP announce response"
                           else
                             let act2 = Cstruct.BE.get_uint32 ann_resp 0 in
                             let rx2 = Cstruct.BE.get_uint32 ann_resp 4 in
@@ -259,13 +324,12 @@ let announce_udp ?proxy ?(allow_private = false) ?(event = "started") ~net ~cloc
   | _ -> Error "UDP tracker missing host or port"
 
 let parse_tracker_response body =
-  match Bencode.parse_bounded ~max_depth:6 ~max_bytes:1048576 body with
+  match Bencode.parse_bounded ~max_depth:6 ~max_bytes:524288 body with
   | Error e -> Error ("Tracker bencode err: " ^ e)
   | Ok (Bencode.Dict kvs) -> (
       match List.assoc_opt "failure reason" kvs with
       | Some (Bencode.Bytes msg) -> Error ("Tracker failure: " ^ msg)
-      | _ ->
-          Ok (extract_peers_from_dict kvs))
+      | _ -> Ok (extract_peers_from_dict kvs))
   | Ok _ -> Error "Tracker response not a dictionary"
 
 let resolve_v4_v6_ips host =
@@ -290,25 +354,27 @@ let announce_https ?proxy ?(allow_private = false) ?(event = "started") ~url ~in
         let port = Option.value ~default:443 (Uri.port uri) in
         let resolved = if proxy <> None || host = "" then [] else resolve_v4_v6_ips host in
         let has_forbidden_ip = List.exists (is_forbidden_tracker ~allow_private) resolved in
-        if Uri.scheme uri <> Some "https" || host = "" || is_forbidden_tracker ~allow_private host || has_forbidden_ip then
-          Error ("SSRF blocked HTTPS tracker: " ^ host)
+        if Uri.scheme uri <> Some "https" || host = "" || has_crlf full_url || port <= 0 || port > 65535
+           || is_forbidden_tracker ~allow_private host || (proxy = None && (resolved = [] || has_forbidden_ip))
+        then
+          Error ("SSRF or DNS blocked HTTPS tracker: " ^ host)
         else
           let extra =
             match proxy with
             | Some (px : Socks5.proxy_config) ->
                 let auth_args = match px.auth with Socks5.No_auth -> [] | Socks5.User_pass { username; password } -> [ "--proxy-user"; username ^ ":" ^ password ] in
-                [ "--socks5-hostname"; Printf.sprintf "%s:%d" px.host px.port ] @ auth_args
+                [ "--socks5-hostname"; format_host_header px.host px.port ] @ auth_args
             | None -> (
                 match resolved with
-                | ip :: _ -> [ "--resolve"; Printf.sprintf "%s:%d:%s" host port ip ]
+                | ip :: _ -> [ "--resolve"; format_curl_resolve host port ip ]
                 | [] -> [])
           in
           let args = Array.of_list ([ "/usr/bin/curl"; "-fsS"; "--proto"; "=https"; "--max-redirs"; "0"; "--max-time"; "6" ] @ extra @ [ "--"; full_url ]) in
           let ic = Unix.open_process_args_in "/usr/bin/curl" args in
-          Fun.protect
-            ~finally:(fun () -> ignore (Unix.close_process_in ic))
-            (fun () ->
-              let body = In_channel.input_all ic in
+          let body = In_channel.input_all ic in
+          match Unix.close_process_in ic with
+          | Unix.WEXITED 0 ->
               if body = "" then Error "Empty HTTPS tracker response"
-              else parse_tracker_response body))
+              else parse_tracker_response body
+          | _ -> Error "HTTPS tracker curl request failed")
   with exn -> Error ("HTTPS tracker err: " ^ Printexc.to_string exn)

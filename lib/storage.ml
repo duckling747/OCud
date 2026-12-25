@@ -37,8 +37,11 @@ let compute_slices ~files ~file_name ~piece_length ~piece_index ~byte_length =
       else None)
     entries
 
-let has_symlink_component base_dir rel_path =
-  let segs = String.split_on_char '/' rel_path |> List.filter (fun s -> s <> "") in
+let has_unsafe_path_component base_dir rel_path =
+  let raw_segs = String.split_on_char '/' rel_path in
+  if List.exists (fun s -> s = ".." || s = "." || String.contains s '\x00' || String.contains s '\\') raw_segs then true
+  else
+  let segs = List.filter (fun s -> s <> "") raw_segs in
   let rec walk cur = function
     | [] -> false
     | seg :: rest ->
@@ -51,11 +54,12 @@ let has_symlink_component base_dir rel_path =
   walk base_dir segs
 
 let write_verified_piece ~download_dir ?files ~file_name ~piece_length ~piece_index ~expected_sha1_raw ~data () =
-  if not (verify_piece ~expected_sha1_raw ~data) then
+  if piece_index < 0 || piece_length <= 0 then Error "Invalid piece index or length"
+  else if not (verify_piece ~expected_sha1_raw ~data) then
     Error (Printf.sprintf "SHA-1 mismatch on piece #%d" piece_index)
   else
     let slices = compute_slices ~files ~file_name ~piece_length ~piece_index ~byte_length:(String.length data) in
-    if List.exists (fun (rel_path, _, _, _) -> has_symlink_component download_dir rel_path) slices then
+    if List.exists (fun (rel_path, _, _, _) -> has_unsafe_path_component download_dir rel_path) slices then
       Error "Security block: symlink detected in storage target path"
     else begin
       List.iter
@@ -73,7 +77,7 @@ let write_verified_piece ~download_dir ?files ~file_name ~piece_length ~piece_in
 let read_piece ~download_dir ?files ~file_name ~piece_length ~piece_index ~byte_length () =
   try
     let slices = compute_slices ~files ~file_name ~piece_length ~piece_index ~byte_length in
-    if List.exists (fun (rel_path, _, _, _) -> has_symlink_component download_dir rel_path) slices then
+    if List.exists (fun (rel_path, _, _, _) -> has_unsafe_path_component download_dir rel_path) slices then
       Error "Security block: symlink detected in storage read path"
     else begin
       let out = Bytes.make byte_length '\x00' in

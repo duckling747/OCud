@@ -14,6 +14,7 @@ type t = {
   files : file_entry list;
   trackers : string list;
   webseeds : string list;
+  is_private : bool;
 }
 
 val parse_torrent : string -> (t, string) result

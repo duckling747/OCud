@@ -104,7 +104,7 @@ let on_ack_delay st ~rtt_delay_us ~bytes_acked =
   st.cwnd_bytes
 
 let now_us () =
-  Int32.of_float (mod_float (Unix.gettimeofday () *. 1_000_000.0) 2_147_483_647.0)
+  Int64.to_int32 (Int64.of_float (mod_float (Unix.gettimeofday () *. 1_000_000.0) 4_294_967_296.0))
 
 let seq_inc s = (s + 1) land 0xffff
 
@@ -151,14 +151,22 @@ let drain_ooo st =
   in
   loop ()
 
+let same_udp_endpoint a b =
+  match (a, b) with
+  | `Udp (ip1, p1), `Udp (ip2, p2) ->
+      p1 = p2 && String.equal (Fmt.str "%a" Eio.Net.Ipaddr.pp ip1) (Fmt.str "%a" Eio.Net.Ipaddr.pp ip2)
+  | _ -> false
+
 let pump_once st ~timeout =
   let buf = Cstruct.create 4096 in
-  let _sender, len = Eio.Time.with_timeout_exn st.clock timeout (fun () -> Eio.Net.recv st.sock buf) in
+  let sender, len = Eio.Time.with_timeout_exn st.clock timeout (fun () -> Eio.Net.recv st.sock buf) in
+  if not (same_udp_endpoint sender st.dst) then None
+  else
   let raw = Cstruct.to_string ~off:0 ~len buf in
   match decode_packet raw with
   | Error _ -> None
   | Ok (h, payload) ->
-      if h.conn_id <> st.conn_id_recv && h.conn_id <> st.conn_id_send then None
+      if h.conn_id <> st.conn_id_recv then None
       else begin
         let diff = Int32.abs (Int32.sub (now_us ()) h.timestamp_us) in
         st.last_ts_diff <- diff;
@@ -286,7 +294,8 @@ let connect ~sw ~net ~clock ~host ~port =
         in
         let sock = (Eio.Net.datagram_socket ~sw net bind_addr :> [ `Generic ] Eio.Net.datagram_socket_ty Eio.Resource.t) in
         let clock_gen = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
-        let conn_id_recv = Random.int 65534 in
+        let r2 = Mirage_crypto_rng.generate 2 in
+        let conn_id_recv = ((Char.code r2.[0] lsl 8) lor Char.code r2.[1]) mod 65534 in
         let conn_id_send = seq_inc conn_id_recv in
         let st =
           {

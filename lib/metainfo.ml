@@ -14,6 +14,7 @@ type t = {
   files : file_entry list;
   trackers : string list;
   webseeds : string list;
+  is_private : bool;
 }
 
 let find_key k = function Bencode.Dict kvs -> List.assoc_opt k kvs | _ -> None
@@ -57,7 +58,7 @@ let extract_raw_info_slice raw =
             if p >= len then None
             else
               match raw.[p] with
-              | '0' .. '9' -> read_len (p + 1) ((acc * 10) + (Char.code raw.[p] - 48))
+              | '0' .. '9' when acc <= len -> read_len (p + 1) ((acc * 10) + (Char.code raw.[p] - 48))
               | ':' ->
                   let end_p = p + 1 + acc in
                   if end_p > len then None else Some end_p
@@ -77,7 +78,7 @@ let extract_raw_info_slice raw =
               if i >= len then None
               else
                 match raw.[i] with
-                | '0' .. '9' -> read_klen (i + 1) ((acc * 10) + (Char.code raw.[i] - 48))
+                | '0' .. '9' when acc <= len -> read_klen (i + 1) ((acc * 10) + (Char.code raw.[i] - 48))
                 | ':' ->
                     let kstart = i + 1 in
                     let vstart = kstart + acc in
@@ -161,6 +162,21 @@ let parse_torrent raw =
                 List.filter_map (function Bencode.Bytes u when String.trim u <> "" -> Some (String.trim u) | _ -> None) urls
             | _ -> []
           in
-          if piece_length <= 0 || piece_length > 67_108_864 || total_length < 0L then Error "Invalid piece or file length"
-          else if num_pieces = 0 then Error "No valid SHA-1 pieces in torrent"
-          else Ok { name; info_hash_raw; info_hash_hex; piece_length; piece_hashes; total_length; files; trackers; webseeds }))
+          let is_private =
+            match find_key "private" info_dict with
+            | Some (Bencode.Int 1L) -> true
+            | Some (Bencode.Bytes "1") -> true
+            | _ -> false
+          in
+          let expected_pieces =
+            if piece_length <= 0 || total_length <= 0L then -1L
+            else Int64.div (Int64.add total_length (Int64.sub (Int64.of_int piece_length) 1L)) (Int64.of_int piece_length)
+          in
+          let has_dup_paths =
+            let seen = Hashtbl.create 16 in
+            List.exists (fun e -> if Hashtbl.mem seen e.rel_path then true else (Hashtbl.add seen e.rel_path (); false)) files
+          in
+          if piece_length <= 0 || piece_length > 67_108_864 || total_length <= 0L then Error "Invalid piece or file length"
+          else if not pieces_aligned || num_pieces = 0 || Int64.of_int num_pieces <> expected_pieces then Error "Piece hash count mismatch"
+          else if files = [] || has_dup_paths then Error "Invalid or duplicate file paths in torrent"
+          else Ok { name; info_hash_raw; info_hash_hex; piece_length; piece_hashes; total_length; files; trackers; webseeds; is_private }))

@@ -34,11 +34,16 @@ let compute_merkle_root leaf_hashes =
       reduce padded
 
 let sanitize_seg s =
-  let b = Filename.basename (String.trim s) in
-  if b = "" || b = "." || b = ".." then "unnamed" else b
+  let cleaned =
+    String.map (function '/' | '\\' | '\000' -> '_' | c -> c) (String.trim s)
+  in
+  match cleaned with
+
+  | "" | "." | ".." -> None
+  | seg -> Some seg
 
 let parse_file_tree ~root_name tree =
-  let root = sanitize_seg root_name in
+  let root = Option.value (sanitize_seg root_name) ~default:"unnamed" in
   let rec walk prefix node acc =
     match node with
     | Bencode.Dict kvs -> (
@@ -46,8 +51,8 @@ let parse_file_tree ~root_name tree =
         | Some (Bencode.Dict leaf_kvs) ->
             let length =
               match List.assoc_opt "length" leaf_kvs with
-              | Some (Bencode.Int l) -> l
-              | _ -> 0L
+              | Some (Bencode.Int l) when l >= 0L -> l
+              | _ -> -1L
             in
             let pieces_root_sha256 =
               match List.assoc_opt "pieces root" leaf_kvs with
@@ -55,10 +60,16 @@ let parse_file_tree ~root_name tree =
               | _ -> None
             in
             let rel_path = String.concat "/" (root :: List.rev prefix) in
-            { rel_path; length; pieces_root_sha256 } :: acc
+            if length < 0L || List.exists (fun e -> e.rel_path = rel_path) acc then acc
+            else { rel_path; length; pieces_root_sha256 } :: acc
         | _ ->
             List.fold_left
-              (fun a (k, v) -> if k = "" then a else walk (sanitize_seg k :: prefix) v a)
+              (fun a (k, v) ->
+                if k = "" then a
+                else
+                  match sanitize_seg k with
+                  | None -> walk prefix v a
+                  | Some seg -> walk (seg :: prefix) v a)
               acc kvs)
     | _ -> acc
   in

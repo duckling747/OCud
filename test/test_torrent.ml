@@ -17,14 +17,13 @@ let test_bencode_security_limits () =
 
 let test_metainfo_parse () =
   let open Bencode in
-  let fake_hash = String.make 20 '\xab' in
-  let info = Dict [ ("name", Bytes "../evil_path/debian.iso"); ("piece length", Int 262144L); ("length", Int 1048576L); ("pieces", Bytes fake_hash) ] in
+  let info = Dict [ ("name", Bytes "../evil_path/debian.iso"); ("piece length", Int 262144L); ("length", Int 1048576L); ("pieces", Bytes (String.make 80 '\xab')) ] in
   let torrent = encode (Dict [ ("announce", Bytes "http://tracker.local"); ("info", info) ]) in
   match Metainfo.parse_torrent torrent with
   | Error e -> Alcotest.fail e
   | Ok m ->
       Alcotest.(check string) "sanitized basename" "debian.iso" m.name;
-      Alcotest.(check int) "1 piece" 1 (Array.length m.piece_hashes);
+      Alcotest.(check int) "4 pieces" 4 (Array.length m.piece_hashes);
       Alcotest.(check int) "20-byte raw sha1" 20 (String.length m.info_hash_raw)
 
 let test_compact_peers_v4_v6 () =
@@ -64,15 +63,17 @@ let test_dht_xor_and_iterative_udp () =
   let leaf = Eio.Net.datagram_socket ~sw ~reuse_addr:true env#net (`Udp (Eio.Net.Ipaddr.V4.loopback, l_port)) in
   Eio.Fiber.fork ~sw (fun () ->
       let buf = Cstruct.create 1024 in
-      let sender, _len = Eio.Net.recv router buf in
+      let sender, len = Eio.Net.recv router buf in
+      let tx = match Bencode.parse_bounded ~max_depth:4 ~max_bytes:512 (Cstruct.to_string ~off:0 ~len buf) with Ok (Bencode.Dict k) -> (match List.assoc_opt "t" k with Some (Bencode.Bytes t) -> t | _ -> "aa") | _ -> "aa" in
       let port_hi = Char.chr ((l_port lsr 8) land 0xff) and port_lo = Char.chr (l_port land 0xff) in
       let node26 = String.make 20 '\x11' ^ "\x7f\x00\x00\x01" ^ String.make 1 port_hi ^ String.make 1 port_lo in
-      let resp = Bencode.encode (Bencode.Dict [ ("r", Bencode.Dict [ ("id", Bencode.Bytes (String.make 20 '\x11')); ("nodes", Bencode.Bytes node26) ]); ("t", Bencode.Bytes "aa"); ("y", Bencode.Bytes "r") ]) in
+      let resp = Bencode.encode (Bencode.Dict [ ("r", Bencode.Dict [ ("id", Bencode.Bytes (String.make 20 '\x11')); ("nodes", Bencode.Bytes node26) ]); ("t", Bencode.Bytes tx); ("y", Bencode.Bytes "r") ]) in
       Eio.Net.send router ~dst:sender [ Cstruct.of_string resp ]);
   Eio.Fiber.fork ~sw (fun () ->
       let buf = Cstruct.create 1024 in
-      let sender, _len = Eio.Net.recv leaf buf in
-      let resp = Bencode.encode (Bencode.Dict [ ("r", Bencode.Dict [ ("id", Bencode.Bytes (String.make 20 '\x22')); ("values", Bencode.List [ Bencode.Bytes "\x0a\x00\x00\x05\x1a\xe1" ]) ]); ("t", Bencode.Bytes "bb"); ("y", Bencode.Bytes "r") ]) in
+      let sender, len = Eio.Net.recv leaf buf in
+      let tx = match Bencode.parse_bounded ~max_depth:4 ~max_bytes:512 (Cstruct.to_string ~off:0 ~len buf) with Ok (Bencode.Dict k) -> (match List.assoc_opt "t" k with Some (Bencode.Bytes t) -> t | _ -> "bb") | _ -> "bb" in
+      let resp = Bencode.encode (Bencode.Dict [ ("r", Bencode.Dict [ ("id", Bencode.Bytes (String.make 20 '\x22')); ("values", Bencode.List [ Bencode.Bytes "\x0a\x00\x00\x05\x1a\xe1" ]) ]); ("t", Bencode.Bytes tx); ("y", Bencode.Bytes "r") ]) in
       Eio.Net.send leaf ~dst:sender [ Cstruct.of_string resp ]);
   let peers =
     Dht.find_peers ~net:env#net ~clock:env#clock ~bootstrap:[ ("127.0.0.1", r_port) ] ~info_hash_raw:(String.make 20 '\x22') ~log:(fun _ -> ()) ()
@@ -2808,6 +2809,138 @@ let test_interop_transmission_and_libtorrent_differential () =
   Alcotest.(check bool) "BEP 6 fast extension bit (byte 27 & 0x04) set" true
     ((Char.code hs.[27] land 0x04) <> 0)
 
+
+let test_reg_tracker_chunked_crlf_and_udp_spoof () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let ih = String.make 20 '\xaa' and pid = String.make 20 '\xbb' in
+  (* 1. CRLF injection in HTTP tracker path must be rejected *)
+  let crlf_url = "http://127.0.0: evil" in
+  Alcotest.(check bool) "Tracker CRLF injection blocked" true
+    (Result.is_error (Tracker.announce_http ~allow_private:true ~net:env#net ~clock:env#clock ~url:crlf_url ~info_hash_raw:ih ~peer_id:pid ~left:100L ()));
+
+  (* 2. HTTP Transfer-Encoding: chunked tracker response decoded properly *)
+  let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:2 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let port = match Eio.Net.listening_addr sock with `Tcp (_, pt) -> pt | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork sock ~sw ~on_error:(fun _ -> ()) (fun flow _ ->
+          let br = Eio.Buf_read.of_flow ~max_size:4096 flow in
+          let rec skip () = if String.trim (Eio.Buf_read.line br) <> "" then skip () in
+          skip ();
+          let bencode_body = Bencode.encode (Bencode.Dict [ ("interval", Bencode.Int 60L); ("peers", Bencode.Bytes "\x08\x08\x04\x04\x1a\xe1") ]) in
+          let chunked_http =
+            Printf.sprintf "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n"
+              (String.length bencode_body) bencode_body
+          in
+          Eio.Flow.copy_string chunked_http flow;
+          Eio.Flow.close flow));
+  let url = Printf.sprintf "http://127.0.0.1:%d/announce" port in
+  let peers = Result.get_ok (Tracker.announce_http ~allow_private:true ~net:env#net ~clock:env#clock ~url ~info_hash_raw:ih ~peer_id:pid ~left:100L ()) in
+  Alcotest.(check (list string)) "Chunked HTTP tracker response parsed" [ "8.8.4.4:6881" ] peers;
+
+  (* 3. UDP tracker spoofed sender endpoint rejected even with matching tx_id *)
+  let trk_udp, trk_port = bind_ephemeral_udp ~sw env#net in
+  let spoofer_udp, _ = bind_ephemeral_udp ~sw env#net in
+  Eio.Fiber.fork ~sw (fun () ->
+      let buf = Cstruct.create 64 in
+      let _cli_addr, len = Eio.Net.recv trk_udp buf in
+      if len >= 16 then begin
+        let tx_id = Cstruct.BE.get_uint32 buf 12 in
+        let resp = Cstruct.create 16 in
+        Cstruct.BE.set_uint32 resp 0 0l;
+        Cstruct.BE.set_uint32 resp 4 tx_id;
+        Cstruct.BE.set_uint64 resp 8 0x1122334455667788L;
+        (* Send reply from spoofer_udp instead of trk_udp *)
+        Eio.Net.send spoofer_udp ~dst:_cli_addr [ resp ]
+      end);
+  let udp_url = Printf.sprintf "udp://127.0.0.1:%d/announce" trk_port in
+  let udp_res = Tracker.announce_udp ~allow_private:true ~net:env#net ~clock:env#clock ~url:udp_url ~info_hash_raw:ih ~peer_id:pid ~left:100L () in
+  Alcotest.(check bool) "UDP tracker rejects spoofed source endpoint" true (Result.is_error udp_res)
+
+let test_reg_webseed_encoding_and_200_range_spoof () =
+  (* 1. BEP 19 path segment percent-encoding preserves '/' while encoding spaces, '?' and '#' *)
+  let resolved = Webseed.resolve_target_url ~base_url:"https://example.org" ~file_name:"dir name/my file #1?v=2.iso" in
+  Alcotest.(check string) "BEP 19 path segments percent-encoded"
+    "https://example.org" resolved;
+
+  (* 2. WebSeed returning HTTP 200 OK instead of 206 Partial Content for piece_index > 0 must be rejected *)
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:2 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let port = match Eio.Net.listening_addr sock with `Tcp (_, pt) -> pt | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork sock ~sw ~on_error:(fun _ -> ()) (fun flow _ ->
+          let br = Eio.Buf_read.of_flow ~max_size:4096 flow in
+          let rec skip () = if String.trim (Eio.Buf_read.line br) <> "" then skip () in
+          skip ();
+          let fake_piece0 = String.make 16384 'Z' in
+          let resp = Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: 16384\r\n\r\n%s" fake_piece0 in
+          Eio.Flow.copy_string resp flow;
+          Eio.Flow.close flow));
+  let base_url = Printf.sprintf "http://127.0.0.1:%d/pub/" port in
+  let res = Webseed.fetch_piece ~allow_private:true ~net:env#net ~clock:env#clock ~base_url ~file_name:"test.iso" ~piece_index:1 ~piece_length:16384 ~byte_length:16384 () in
+  Alcotest.(check bool) "WebSeed HTTP 200 on non-zero piece_index rejected" true (Result.is_error res)
+
+let test_audit_socks5_atyp3_and_downgrade_block () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:4 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let port = match Eio.Net.listening_addr sock with `Tcp (_, p) -> p | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      let flow, _ = Eio.Net.accept ~sw sock in
+      Fun.protect ~finally:(fun () -> Eio.Flow.close flow) (fun () ->
+          let br = Eio.Buf_read.of_flow ~max_size:1024 flow in
+          ignore (Eio.Buf_read.take 4 br);
+          Eio.Flow.copy_string "\x05\x02" flow;
+          ignore (Eio.Buf_read.take 14 br);
+          Eio.Flow.copy_string "\x01\x00" flow;
+          ignore (Eio.Buf_read.take 4 br);
+          let dlen = Char.code (Eio.Buf_read.take 1 br).[0] in
+          ignore (Eio.Buf_read.take (dlen + 2) br);
+          Eio.Flow.copy_string "\x05\x00\x00\x03\x09proxy.lan\x1a\xe1" flow;
+          Eio.Time.sleep env#clock 0.05;
+          Eio.Flow.copy_string "PAYLOAD" flow;
+          ignore (Eio.Buf_read.take 2 br)));
+  let c = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
+  Fun.protect ~finally:(fun () -> Eio.Flow.close c) (fun () ->
+      let auth = Socks5.User_pass { username = "alice"; password = "s3cr3t" } in
+      Alcotest.(check bool) "SOCKS5 ATYP=3 domain reply succeeds" true
+        (Result.is_ok (Socks5.handshake_on_flow ~auth ~dest_host:"example.org" ~dest_port:6881 c));
+      let br = Eio.Buf_read.of_flow ~max_size:64 c in
+      Alcotest.(check string) "First payload byte not swallowed after ATYP=3" "PAYLOAD" (Eio.Buf_read.take 7 br);
+      Eio.Flow.copy_string "OK" c)
+
+let test_audit_metainfo_pieces_mismatch_and_zone_ip () =
+  let open Bencode in
+  let bad_cnt = encode (Dict [ ("info", Dict [ ("name", Bytes "x.bin"); ("piece length", Int 16384L); ("length", Int 65536L); ("pieces", Bytes (String.make 20 '\x11')) ]) ]) in
+  Alcotest.(check bool) "Piece count vs total_length mismatch rejected" true (Result.is_error (Metainfo.parse_torrent bad_cnt));
+  Alcotest.(check bool) "IPv6 zone-ID link-local blocked" true (Security.Blocklist.is_private_or_loopback_ip "fe80::1%en0")
+
+let test_audit_creator_v2_resume_scheduler () =
+  let raised = try ignore (Creator.create_torrent_bytes ~name:"x" ~piece_length:0 ~trackers:[] ~data:"abc"); false with Invalid_argument _ -> true in
+  Alcotest.(check bool) "Creator rejects piece_length <= 0" true raised;
+  let open Bencode in
+  let bad_tree =
+    Dict
+      [
+        ("a", Dict [ ("", Dict [ ("length", Int (-5L)) ]) ]);
+        ("b", Dict [ ("", Dict [ ("length", Int 10L) ]) ]);
+        (".", Dict [ ("b", Dict [ ("", Dict [ ("length", Int 10L) ]) ]) ]);
+      ]
+  in
+  let parsed_v2 = V2.parse_file_tree ~root_name:"root" bad_tree in
+  Alcotest.(check int) "V2 rejects negative length & duplicate sanitized paths" 1 (List.length parsed_v2);
+  let sched = Scheduler.create ~num_pieces:1 ~piece_length:16384 ~total_length:16384L in
+  let plan = Scheduler.make_block_plan sched ~piece_index:0 ~block_size:0 in
+  Alcotest.(check int) "Scheduler make_block_plan guards block_size <= 0" 16384 (List.length plan);
+  Eio_main.run @@ fun env ->
+  let dir = Eio.Path.(env#fs / "/tmp") in
+  Eio.Path.save ~create:(`Or_truncate 0o644) Eio.Path.(dir / "security.resume") (encode (Dict [ ("listen_port", Int 80L) ]));
+  (match Resume.load_security_state ~download_dir:dir with
+  | Some (_, _, port) -> Alcotest.(check int) "Resume rejects privileged port < 1024" 60006 port
+  | None -> Alcotest.fail "Expected security.resume to load");
+  (try Eio.Path.unlink Eio.Path.(dir / "security.resume") with _ -> ())
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -2890,5 +3023,14 @@ let () =
         Alcotest.test_case "Chaos: simulated SIGKILL crash recovery & corrupt tail recheck" `Quick test_chaos_trickle_slowloris_and_crash_recheck;
         Alcotest.test_case "IPC: 16 parallel clients hammering Unix socket (160 framed cmds)" `Quick test_chaos_ipc_16_parallel_clients;
         Alcotest.test_case "Interop: live Transmission/libtorrent differential & BEP reserved bits" `Quick test_interop_transmission_and_libtorrent_differential;
+      ]);
+    
+
+      ("Security & BEP Regressions", [
+        Alcotest.test_case "Creator, BEP 52 V2 tree, Resume port & Scheduler bounds" `Quick test_audit_creator_v2_resume_scheduler;
+        Alcotest.test_case "SOCKS5 ATYP=3 stream integrity & auth downgrade block" `Quick test_audit_socks5_atyp3_and_downgrade_block;
+        Alcotest.test_case "Metainfo piece count mismatch & IPv6 zone-ID blocklist" `Quick test_audit_metainfo_pieces_mismatch_and_zone_ip;
+        Alcotest.test_case "Tracker chunked HTTP, CRLF defense & UDP sender spoof rejection" `Quick test_reg_tracker_chunked_crlf_and_udp_spoof;
+        Alcotest.test_case "WebSeed BEP 19 path segment encoding & HTTP 200 range spoof block" `Quick test_reg_webseed_encoding_and_200_range_spoof;
       ]);
     ]

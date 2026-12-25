@@ -41,14 +41,16 @@ let handshake_on_flow ~auth ~dest_host ~dest_port flow =
     else
       let auth_res =
         match (Char.code choice.[1], auth) with
-        | 0x00, _ -> Ok ()
+        | 0x00, No_auth -> Ok ()
+        | 0x00, User_pass _ -> Error "SOCKS5 server attempted auth downgrade to No_auth"
         | 0x02, User_pass { username; password } -> (
             match build_user_pass_auth ~username ~password with
             | Error e -> Error e
             | Ok pkt ->
                 Eio.Flow.copy_string pkt flow;
                 let resp = Eio.Buf_read.take 2 br in
-                if resp.[1] = '\x00' then Ok () else Error "SOCKS5 authentication failed")
+                if resp.[0] = '\x01' && resp.[1] = '\x00' then Ok ()
+                else Error "SOCKS5 authentication failed")
         | 0xff, _ -> Error "SOCKS5 no acceptable auth method"
         | code, _ -> Error (Printf.sprintf "SOCKS5 unsupported auth method: %d" code)
       in
@@ -63,13 +65,14 @@ let handshake_on_flow ~auth ~dest_host ~dest_port flow =
               if rep_hdr.[0] <> '\x05' || rep_hdr.[1] <> '\x00' then
                 Error (Printf.sprintf "SOCKS5 connect rejected (code=%d)" (Char.code rep_hdr.[1]))
               else
-                let skip =
+                let skip_res =
                   match Char.code rep_hdr.[3] with
-                  | 1 -> 4 + 2
-                  | 4 -> 16 + 2
-                  | 3 -> 1 + Char.code (Eio.Buf_read.take 1 br).[0] + 2
-                  | _ -> 6
+                  | 1 -> Ok (4 + 2)
+                  | 4 -> Ok (16 + 2)
+                  | 3 -> Ok (Char.code (Eio.Buf_read.take 1 br).[0] + 2)
+                  | atyp -> Error (Printf.sprintf "SOCKS5 unsupported reply ATYP: %d" atyp)
                 in
-                ignore (Eio.Buf_read.take skip br);
-                Ok ())
+                match skip_res with
+                | Error e -> Error e
+                | Ok skip -> ignore (Eio.Buf_read.take skip br); Ok ())
   with exn -> Error ("SOCKS5 I/O error: " ^ Printexc.to_string exn)

@@ -77,8 +77,9 @@ let try_natpmp_map ~net ~clock ~gateway_ip ~port =
         let pkt = build_natpmp_request ~proto:Tcp ~internal_port:port ~external_port:port ~lifetime_sec:3600 in
         Eio.Net.send sock ~dst [ Cstruct.of_string pkt ];
         let buf = Cstruct.create 64 in
-        let _, len = Eio.Net.recv sock buf in
-        match parse_natpmp_response (Cstruct.to_string (Cstruct.sub buf 0 len)) with
+        let sender, len = Eio.Net.recv sock buf in
+        if sender <> dst then Error "NAT-PMP reply source mismatch"
+        else match parse_natpmp_response (Cstruct.to_string (Cstruct.sub buf 0 len)) with
         | Ok (ext_port, _ttl) -> Ok ext_port
         | Error e -> Error e)
   with
@@ -130,7 +131,7 @@ let try_upnp_map ~net ~clock ~internal_ip ~port =
         | Some loc ->
             let desc_xml =
               Eio_unix.run_in_systhread (fun () ->
-                  let ic = Unix.open_process_in (Printf.sprintf "/usr/bin/curl -fsSL --max-time 2 %s" (Filename.quote loc)) in
+                  let ic = Unix.open_process_in (Printf.sprintf "/usr/bin/curl -fsS --proto =http --max-redirs 0 --max-time 2 -- %s" (Filename.quote loc)) in
                   Fun.protect ~finally:(fun () -> ignore (Unix.close_process_in ic)) (fun () -> In_channel.input_all ic))
             in
             let stype = "urn:schemas-upnp-org:service:WANIPConnection:1" in

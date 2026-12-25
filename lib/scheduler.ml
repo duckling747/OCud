@@ -122,6 +122,7 @@ let pick_rarest_piece t ~(states : Types.piece_state array) ~peer_has =
         Some pick
 
 let make_block_plan t ~piece_index ~block_size =
+  let block_size = max 1 block_size in
   let plen = piece_byte_size t piece_index in
   let rec loop off acc =
     if off >= plen then List.rev acc

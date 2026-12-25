@@ -1,4 +1,5 @@
 let create_torrent_bytes ~name ~piece_length ~trackers ~data =
+  if piece_length <= 0 then invalid_arg "piece_length must be > 0";
   let open Bencode in
   let total_len = String.length data in
   let num_pieces = max 1 ((total_len + piece_length - 1) / piece_length) in
