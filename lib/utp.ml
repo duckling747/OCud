@@ -177,13 +177,14 @@ let pump_once st ~timeout =
             send_utp st St_state ~conn_id:st.conn_id_send ~seq_nr:st.seq_nr ~ack_nr:st.ack_nr "";
             st.closed <- true
         | St_data ->
-            if String.length payload > 0 then begin
+            if String.length payload > 0 && Buffer.length st.rx_buf + String.length payload <= 2 * 1024 * 1024 then begin
               let expected = seq_inc st.ack_nr in
+              let dist = (h.seq_nr - st.ack_nr) land 0xffff in
               if h.seq_nr = expected then begin
                 st.ack_nr <- h.seq_nr;
                 Buffer.add_string st.rx_buf payload;
                 drain_ooo st
-              end else if Hashtbl.length st.ooo < 128 then
+              end else if dist > 1 && dist <= 128 && Hashtbl.length st.ooo < 128 then
                 Hashtbl.replace st.ooo h.seq_nr payload
             end;
             send_utp st St_state ~conn_id:st.conn_id_send ~seq_nr:st.seq_nr ~ack_nr:st.ack_nr ""

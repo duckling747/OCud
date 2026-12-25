@@ -137,9 +137,19 @@ let parse_krpc_reply_with_token raw =
 
 let parse_krpc_reply raw = fst (parse_krpc_reply_with_token raw)
 
-let make_token ~secret ~sender_ip =
-  let raw = Digestif.SHA1.(digest_string (secret ^ ":" ^ sender_ip) |> to_raw_string) in
+let make_token_epoch ~secret ~sender_ip ~epoch =
+  let raw = Digestif.SHA1.(digest_string (Printf.sprintf "%s:%s:%Ld" secret sender_ip epoch) |> to_raw_string) in
   String.sub raw 0 8
+
+let make_token ~secret ~sender_ip =
+  let epoch = Int64.div (Int64.of_float (Unix.gettimeofday ())) 300L in
+  make_token_epoch ~secret ~sender_ip ~epoch
+
+let verify_token ~secret ~sender_ip tok =
+  let now_epoch = Int64.div (Int64.of_float (Unix.gettimeofday ())) 300L in
+  let cur = make_token_epoch ~secret ~sender_ip ~epoch:now_epoch in
+  let prev = make_token_epoch ~secret ~sender_ip ~epoch:(Int64.sub now_epoch 1L) in
+  String.length tok = 8 && (Eqaf.equal tok cur || Eqaf.equal tok prev)
 
 let dht_ip_window : (string, float * int) Hashtbl.t = Hashtbl.create 256
 
@@ -195,7 +205,7 @@ let handle_incoming_packet ~table ~secret ~peers_for_hash ~on_announce ~sender_i
               | _ -> None)
           | "announce_peer" -> (
               match (List.assoc_opt "info_hash" args, List.assoc_opt "token" args) with
-              | Some (Bytes ih), Some (Bytes tok) when String.length ih = 20 && Eqaf.equal tok (make_token ~secret ~sender_ip) ->
+              | Some (Bytes ih), Some (Bytes tok) when String.length ih = 20 && verify_token ~secret ~sender_ip tok ->
                   let implied = match List.assoc_opt "implied_port" args with Some (Int 1L) -> true | _ -> false in
                   let ann_port =
                     if implied then sender_port

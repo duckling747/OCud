@@ -280,6 +280,8 @@ let try_mse_handshake ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
             let cs = Cstruct.of_string sel_hdr in
             let crypto_select = Cstruct.BE.get_uint32 cs 0 in
             let pad_d_len = Cstruct.BE.get_uint16 cs 4 in
+            if pad_d_len > 512 then Error "MSE PadD exceeds 512-byte spec limit"
+            else begin
             if pad_d_len > 0 then ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take pad_d_len br));
             let use_rc4 = Int32.logand crypto_select 2l <> 0l in
             if Int32.logand crypto_select 3l = 0l then Error "Peer selected unsupported MSE crypto mode"
@@ -293,7 +295,8 @@ let try_mse_handshake ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
                   if use_rc4 then
                     Ok ({ send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4")
                   else
-                    Ok ({ send_raw; br; cipher = None }, remote_id, "MSE-HDR")))
+                    Ok ({ send_raw; br; cipher = None }, remote_id, "MSE-HDR")
+            end))
   with exn -> Error ("MSE handshake err: " ^ Printexc.to_string exn)
 
 let try_plaintext_handshake ~info_hash_raw ~peer_id ~send_raw br =
@@ -366,6 +369,8 @@ let accept_mse_inbound_multi ?(rc4_only = false) ~info_hashes ~peer_id ~send_raw
           let crypto_provide = Cstruct.BE.get_uint32 cs 8 in
           let pad_c_len = Cstruct.BE.get_uint16 cs 12 in
           let ia_len = Cstruct.BE.get_uint16 cs 14 in
+          if pad_c_len > 512 || ia_len > 68 then Error "MSE PadC (>512) or IA (>68) exceeds bounds"
+          else begin
           if pad_c_len > 0 then ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take pad_c_len br));
           let ia = if ia_len > 0 then Security.Crypto.decrypt cp (Eio.Buf_read.take ia_len br) else "" in
           let use_rc4 = Int32.logand crypto_provide 2l <> 0l in
@@ -394,7 +399,8 @@ let accept_mse_inbound_multi ?(rc4_only = false) ~info_hashes ~peer_id ~send_raw
                 if use_rc4 then
                   Ok (info_hash_raw, { send_raw; br; cipher = Some cp }, remote_id, "MSE-RC4")
                 else
-                  Ok (info_hash_raw, { send_raw; br; cipher = None }, remote_id, "MSE-HDR")))
+                  Ok (info_hash_raw, { send_raw; br; cipher = None }, remote_id, "MSE-HDR"))
+          end)
   with exn -> Error ("Inbound MSE err: " ^ Printexc.to_string exn)
 
 let accept_mse_inbound ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
@@ -420,7 +426,7 @@ let accept_inbound_on_br ~policy ~info_hash_raw ~peer_id ~send_raw br =
         | Ok remote_id ->
             send_raw (build_handshake ~info_hash_raw ~peer_id);
             Ok ({ send_raw; br; cipher = None }, remote_id, "TCP/BEP3"))
-  else accept_mse_inbound ~rc4_only:false ~info_hash_raw ~peer_id ~send_raw br
+  else accept_mse_inbound ~rc4_only:(policy = Security.Require_encrypted) ~info_hash_raw ~peer_id ~send_raw br
 
 let accept_inbound_multi ~policy ~info_hashes ~peer_id flow =
   let send_raw s = Eio.Flow.copy_string s flow in
@@ -447,7 +453,7 @@ let accept_inbound_multi ~policy ~info_hashes ~peer_id flow =
               | Error _ -> try_plain rest)
         in
         try_plain info_hashes
-  else accept_mse_inbound_multi ~rc4_only:false ~info_hashes ~peer_id ~send_raw br
+  else accept_mse_inbound_multi ~rc4_only:(policy = Security.Require_encrypted) ~info_hashes ~peer_id ~send_raw br
 
 let accept_inbound ~policy ~info_hash_raw ~peer_id flow =
   let send_raw s = Eio.Flow.copy_string s flow in

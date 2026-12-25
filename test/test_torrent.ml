@@ -2128,7 +2128,7 @@ let test_tx_mse_header_only_crypto_provide_1 () =
   let port = match Eio.Net.listening_addr srv with `Tcp (_, pt) -> pt | _ -> assert false in
   Eio.Fiber.fork ~sw (fun () ->
       Eio.Net.accept_fork srv ~sw ~on_error:(fun _ -> ()) (fun flow _addr ->
-          match Wire.accept_inbound_multi ~policy:Require_encrypted ~info_hashes:[ ih ] ~peer_id:"-qB5310-hdrsrv000001" flow with
+          match Wire.accept_inbound_multi ~policy:Prefer_encrypted ~info_hashes:[ ih ] ~peer_id:"-qB5310-hdrsrv000001" flow with
           | Ok (_, ch, rid, cipher) ->
               Alcotest.(check string) "Negotiated MSE-HDR when peer offered crypto_provide=1" "MSE-HDR" cipher;
               Alcotest.(check string) "Remote peer_id" "-qB5310-hdrcli000001" rid;
@@ -2941,6 +2941,66 @@ let test_audit_creator_v2_resume_scheduler () =
   | None -> Alcotest.fail "Expected security.resume to load");
   (try Eio.Path.unlink Eio.Path.(dir / "security.resume") with _ -> ())
 
+
+let test_reg_inbound_mse_strict_rc4_and_pad_bounds () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let ih = String.make 20 '\x44' in
+  let send_custom_mse ~crypto_provide ~pad_c_len ~ia_len =
+    let srv = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:2 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+    let port = match Eio.Net.listening_addr srv with `Tcp (_, pt) -> pt | _ -> assert false in
+    let srv_res = ref (Ok "unrun") in
+    Eio.Fiber.fork ~sw (fun () ->
+        Eio.Net.accept_fork srv ~sw ~on_error:(fun _ -> ()) (fun flow _addr ->
+            let r = Wire.accept_inbound_multi ~policy:Require_encrypted ~info_hashes:[ ih ] ~peer_id:"-OC0000-srv000000001" flow in
+            srv_res := Result.map (fun (_, _, _, c) -> c) r;
+            Eio.Flow.close flow));
+    let cflow = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port)) in
+    let send_raw s = Eio.Flow.copy_string s cflow in
+    let br = Eio.Buf_read.of_flow ~max_size:65536 cflow in
+    let kp = Security.Crypto.generate_dh_keypair () in
+    send_raw (Security.Crypto.public_key_bytes kp);
+    let yb = Eio.Buf_read.take 96 br in
+    let s = Result.get_ok (Security.Crypto.compute_shared_secret kp ~remote_pub_bytes:yb) in
+    let req1 = Digestif.SHA1.(digest_string ("req1" ^ s) |> to_raw_string) in
+    let req2 = Digestif.SHA1.(digest_string ("req2" ^ ih) |> to_raw_string) in
+    let req3 = Digestif.SHA1.(digest_string ("req3" ^ s) |> to_raw_string) in
+    let xor20 = String.init 20 (fun i -> Char.chr (Char.code req2.[i] lxor Char.code req3.[i])) in
+    let cp = Security.Crypto.derive_ciphers ~role:Initiator ~shared_secret:s ~info_hash_raw:ih in
+    let enc_hdr = Cstruct.create 16 in
+    Cstruct.BE.set_uint64 enc_hdr 0 0L;
+    Cstruct.BE.set_uint32 enc_hdr 8 crypto_provide;
+    Cstruct.BE.set_uint16 enc_hdr 12 pad_c_len;
+    Cstruct.BE.set_uint16 enc_hdr 14 ia_len;
+    let body = String.make (pad_c_len + ia_len) '\x00' in
+    send_raw (req1 ^ xor20 ^ Security.Crypto.encrypt cp (Cstruct.to_string enc_hdr ^ body));
+    Eio.Time.sleep env#clock 0.05;
+    (try Eio.Flow.close cflow with _ -> ());
+    !srv_res
+  in
+  Alcotest.(check bool) "Inbound Require_encrypted rejects crypto_provide=1 (MSE-HDR)" true
+    (Result.is_error (send_custom_mse ~crypto_provide:1l ~pad_c_len:0 ~ia_len:0));
+  Alcotest.(check bool) "Inbound MSE rejects oversized PadC > 512" true
+    (Result.is_error (send_custom_mse ~crypto_provide:2l ~pad_c_len:600 ~ia_len:0));
+  Alcotest.(check bool) "Inbound MSE rejects oversized IA > 68" true
+    (Result.is_error (send_custom_mse ~crypto_provide:2l ~pad_c_len:0 ~ia_len:128))
+
+let test_reg_utp_stale_seq_ooo_guard () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let cli_addr = `Udp (Eio.Net.Ipaddr.V4.loopback, 61998) in
+  let cli_sock = Eio.Net.datagram_socket ~sw env#net cli_addr in
+  let syn_h = { Utp.ptype = St_syn; conn_id = 5150; timestamp_us = 100l; timestamp_diff_us = 0l; wnd_size = 65536l; seq_nr = 10; ack_nr = 0 } in
+  let flow = Result.get_ok (Utp.accept ~sw ~net:env#net ~clock:env#clock ~client_addr:cli_addr ~syn_header:syn_h) in
+  let buf = Cstruct.create 1024 in
+  let srv_ep, _ = Eio.Net.recv cli_sock buf in
+  let stale_pkt = Utp.encode_packet { ptype = St_data; conn_id = 5151; timestamp_us = 200l; timestamp_diff_us = 0l; wnd_size = 65536l; seq_nr = 5; ack_nr = 1 } "STALE" in
+  let valid_pkt = Utp.encode_packet { ptype = St_data; conn_id = 5151; timestamp_us = 300l; timestamp_diff_us = 0l; wnd_size = 65536l; seq_nr = 11; ack_nr = 1 } "VALID" in
+  Eio.Net.send cli_sock ~dst:srv_ep [ Cstruct.of_string stale_pkt ];
+  Eio.Net.send cli_sock ~dst:srv_ep [ Cstruct.of_string valid_pkt ];
+  let br = Eio.Buf_read.of_flow ~max_size:1024 flow in
+  Alcotest.(check string) "uTP ignores stale out-of-window seq_nr and delivers valid stream" "VALID" (Eio.Buf_read.take 5 br)
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -3032,5 +3092,7 @@ let () =
         Alcotest.test_case "Metainfo piece count mismatch & IPv6 zone-ID blocklist" `Quick test_audit_metainfo_pieces_mismatch_and_zone_ip;
         Alcotest.test_case "Tracker chunked HTTP, CRLF defense & UDP sender spoof rejection" `Quick test_reg_tracker_chunked_crlf_and_udp_spoof;
         Alcotest.test_case "WebSeed BEP 19 path segment encoding & HTTP 200 range spoof block" `Quick test_reg_webseed_encoding_and_200_range_spoof;
+        Alcotest.test_case "Inbound Require_encrypted rejects MSE-HDR & oversized PadC/IA" `Quick test_reg_inbound_mse_strict_rc4_and_pad_bounds;
+        Alcotest.test_case "uTP stale out-of-window seq_nr OOO guard" `Quick test_reg_utp_stale_seq_ooo_guard;
       ]);
     ]
