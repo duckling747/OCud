@@ -127,7 +127,7 @@ let handle_client ~sw ~env engine flow _addr =
       | [ "PROXY"; h; p ] -> (try Engine.set_proxy engine (Some { Socks5.host = h; port = int_of_string p; auth = Socks5.No_auth }) with _ -> ())
       | [ "PROXY"; h; p; u; pw ] -> (try Engine.set_proxy engine (Some { Socks5.host = h; port = int_of_string p; auth = Socks5.User_pass { username = u; password = pw } }) with _ -> ())
       | [ "CREATE"; src; out; trk ] ->
-          let safe_out = Filename.concat "/tmp" (Filename.basename out) in
+          let safe_out = Filename.concat dl_path_str (Filename.basename out) in
           Engine.create_torrent_file engine ~source_path:src ~out_torrent:safe_out ~tracker:trk
       | [ "RSS"; url; pat ] -> Eio.Fiber.fork ~sw (fun () -> Engine.poll_rss_url ~sw ~net:(Eio.Stdenv.net env) ~clock:(Eio.Stdenv.clock env) engine ~rss_url:url ~pattern:pat)
       | "MAGNET" :: rest -> Engine.add_magnet_async ~sw ~net:env#net ~clock:env#clock engine (String.concat " " rest)
@@ -144,7 +144,7 @@ let handle_client ~sw ~env engine flow _addr =
   with End_of_file | Eio.Io _ -> ()
 
 let () =
-  Random.self_init ();
+  Mirage_crypto_rng_unix.use_default ();
   (try Unix.unlink socket_path with Unix.Unix_error _ -> ());
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->

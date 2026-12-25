@@ -77,9 +77,9 @@ module Engine = struct
     t.logs <- stamped :: (if List.length t.logs > 30 then List.filteri (fun i _ -> i < 30) t.logs else t.logs)
 
   let create ~download_dir =
-    let rnd = In_channel.with_open_bin "/dev/urandom" (fun ic -> really_input_string ic 6) in
+    let rnd = Mirage_crypto_rng.generate 6 in
     let peer_id = "-ML0100-" ^ String.concat "" (List.init 6 (fun i -> Printf.sprintf "%02x" (Char.code rnd.[i]))) in
-    let t = { download_dir; peer_id; next_id = 1; swarms = []; selected_id = None; blocklist = Security.Blocklist.empty; block_rules = []; session_paths = []; encryption_policy = Security.Require_encrypted; logs = []; tick = 0; dial_sem = Eio.Semaphore.make 48; dht_table = Dht.create_routing_table ~self_id:peer_id; dht_secret = String.init 16 (fun _ -> Char.chr (Random.int 256)); down_limiter = Limiter.create_bucket ~max_kbps:0; up_limiter = Limiter.create_bucket ~max_kbps:0; proxy = None; listen_port = 60006 } in
+    let t = { download_dir; peer_id; next_id = 1; swarms = []; selected_id = None; blocklist = Security.Blocklist.empty; block_rules = []; session_paths = []; encryption_policy = Security.Require_encrypted; logs = []; tick = 0; dial_sem = Eio.Semaphore.make 48; dht_table = Dht.create_routing_table ~self_id:peer_id; dht_secret = Mirage_crypto_rng.generate 16; down_limiter = Limiter.create_bucket ~max_kbps:0; up_limiter = Limiter.create_bucket ~max_kbps:0; proxy = None; listen_port = 60006 } in
     (match Resume.load_security_state ~download_dir with
     | None -> ()
     | Some (pol, rules, port) ->
@@ -322,11 +322,11 @@ module Engine = struct
                                    List.iter
                                      (fun url ->
                                        if String.starts_with ~prefix:"udp://" url then
-                                         ignore (Tracker.announce_udp ~event:"completed" ~net ~clock ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ())
+                                         ignore (Tracker.announce_udp ?proxy:t.proxy ~event:"completed" ~net ~clock ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ())
                                        else if String.starts_with ~prefix:"http://" url then
-                                         ignore (Tracker.announce_http ~allow_private:true ~event:"completed" ~net ~clock ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ())
+                                         ignore (Tracker.announce_http ?proxy:t.proxy ~allow_private:true ~event:"completed" ~net ~clock ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ())
                                        else if String.starts_with ~prefix:"https://" url then
-                                         ignore (Tracker.announce_https ~event:"completed" ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ()))
+                                         ignore (Tracker.announce_https ?proxy:t.proxy ~event:"completed" ~url ~info_hash_raw:s.meta.info_hash_raw ~peer_id:t.peer_id ~left:0L ()))
                                      s.meta.trackers
                                  end else
                                    s.status_msg <- Printf.sprintf "DOWNLOADING (%d/%d)" done_cnt tot_p;
@@ -442,7 +442,7 @@ module Engine = struct
         | Some pidx ->
             let plen = Scheduler.piece_byte_size s.scheduler pidx in
             let t0 = Unix.gettimeofday () in
-            (match Webseed.fetch_piece ~net ~clock ~base_url ~file_name:s.meta.name ~piece_index:pidx ~piece_length:s.meta.piece_length ~byte_length:plen () with
+            (match Webseed.fetch_piece ?proxy:t.proxy ~net ~clock ~base_url ~file_name:s.meta.name ~piece_index:pidx ~piece_length:s.meta.piece_length ~byte_length:plen () with
             | Error _ ->
                 s.piece_states.(pidx) <- Missing
             | Ok data -> (
@@ -510,9 +510,9 @@ module Engine = struct
                   Eio.Fiber.List.iter
                     (fun url ->
                       let res =
-                        if String.starts_with ~prefix:"udp://" url then Tracker.announce_udp ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
-                        else if String.starts_with ~prefix:"http://" url then Tracker.announce_http ~allow_private ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
-                        else if String.starts_with ~prefix:"https://" url then Tracker.announce_https ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        if String.starts_with ~prefix:"udp://" url then Tracker.announce_udp ?proxy:t.proxy ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        else if String.starts_with ~prefix:"http://" url then Tracker.announce_http ?proxy:t.proxy ~allow_private ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        else if String.starts_with ~prefix:"https://" url then Tracker.announce_https ?proxy:t.proxy ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
                         else Error "Unsupported tracker scheme"
                       in
                       match res with
@@ -521,7 +521,7 @@ module Engine = struct
                     (if meta.trackers <> [] then meta.trackers
                      else [ "udp://tracker.opentrackr.org:1337/announce"; "udp://open.stealth.si:80/announce"; "udp://tracker.torrent.eu.org:451/announce" ]))
                 (fun () ->
-                  if enable_dht then begin
+                  if enable_dht && t.proxy = None then begin
                     let dht_peers = Dht.find_peers ~net ~clock ~announce_port:t.listen_port ~info_hash_raw:meta.info_hash_raw ~log:(fun msg -> push_log t (Printf.sprintf "#%d %s" id msg)) () in
                     push_log t (Printf.sprintf "#%d DHT finished: %d peers" id (List.length dht_peers));
                     add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"DHT/BEP5" dht_peers
@@ -544,16 +544,16 @@ module Engine = struct
                   Eio.Fiber.List.iter
                     (fun url ->
                       let res =
-                        if String.starts_with ~prefix:"udp://" url then Tracker.announce_udp ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
-                        else if String.starts_with ~prefix:"http://" url then Tracker.announce_http ~allow_private ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
-                        else if String.starts_with ~prefix:"https://" url then Tracker.announce_https ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        if String.starts_with ~prefix:"udp://" url then Tracker.announce_udp ?proxy:t.proxy ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        else if String.starts_with ~prefix:"http://" url then Tracker.announce_http ?proxy:t.proxy ~allow_private ~net ~clock ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
+                        else if String.starts_with ~prefix:"https://" url then Tracker.announce_https ?proxy:t.proxy ~url ~info_hash_raw:meta.info_hash_raw ~peer_id:t.peer_id ~left:meta.total_length ()
                         else Error "Unsupported"
                       in
                       match res with
                       | Ok addrs -> add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"TRK/REANN" addrs
                       | Error _ -> ())
                     trk_urls;
-                  if enable_dht && t.encryption_policy = Security.Require_encrypted then begin
+                  if enable_dht && t.proxy = None && t.encryption_policy = Security.Require_encrypted then begin
                     let more_dht = Dht.find_peers ~net ~clock ~announce_port:t.listen_port ~info_hash_raw:meta.info_hash_raw ~log:(fun _ -> ()) () in
                     add_discovered_peers ~sw ~net ~clock t s ~client:"connecting..." ~cipher:"DHT/REANN" more_dht
                   end
@@ -565,14 +565,30 @@ module Engine = struct
         | exn -> push_log t ("File err: " ^ Printexc.to_string exn))
 
 
+  let dial_peer_proxy_aware ~sw ~net ~clock t ~host ~service =
+    match t.proxy with
+    | None -> dial_peer_racing ~sw ~net ~clock ~host ~service
+    | Some px -> (
+        let paddrs = Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int px.port) net px.host) in
+        match paddrs with
+        | [] -> failwith "SOCKS5 proxy DNS failed"
+        | paddr :: _ ->
+            let pflow = Eio.Time.with_timeout_exn clock 4.0 (fun () -> Eio.Net.connect ~sw net paddr) in
+            let dport = Option.value ~default:6881 (int_of_string_opt service) in
+            (match Socks5.handshake_on_flow ~auth:px.auth ~dest_host:host ~dest_port:dport pflow with
+            | Ok () -> (pflow :> Eio.Flow.two_way_ty Eio.Resource.t)
+            | Error e -> Eio.Flow.close pflow; failwith e))
+
   let fetch_ut_metadata_from_peer ~net ~clock t ~info_hash_raw ~expected_hex addr =
+    if Security.Blocklist.is_blocked_endpoint t.blocklist addr then None
+    else
     match parse_host_port addr with
     | None -> None
     | Some (host, service) -> (
         try
           Eio.Switch.run @@ fun sw ->
           let hs_attempt pol =
-            let f = dial_peer_racing ~sw ~net ~clock ~host ~service in
+            let f = dial_peer_proxy_aware ~sw ~net ~clock t ~host ~service in
             Eio.Time.with_timeout_exn clock 4.0 (fun () -> Wire.negotiate_outbound ~policy:pol ~info_hash_raw ~peer_id:t.peer_id f)
           in
           (
@@ -689,19 +705,21 @@ module Engine = struct
                 (fun tr_url ->
                   let res =
                     if String.starts_with ~prefix:"udp://" tr_url then
-                      Tracker.announce_udp ~net ~clock ~url:tr_url ~info_hash_raw:mag.info_hash_raw ~peer_id:t.peer_id ~left:0L ()
+                      Tracker.announce_udp ?proxy:t.proxy ~net ~clock ~url:tr_url ~info_hash_raw:mag.info_hash_raw ~peer_id:t.peer_id ~left:0L ()
                     else if String.starts_with ~prefix:"https://" tr_url then
-                      Tracker.announce_https ~url:tr_url ~info_hash_raw:mag.info_hash_raw ~peer_id:t.peer_id ~left:0L ()
+                      Tracker.announce_https ?proxy:t.proxy ~url:tr_url ~info_hash_raw:mag.info_hash_raw ~peer_id:t.peer_id ~left:0L ()
                     else
-                      Tracker.announce_http ~net ~clock ~url:tr_url ~info_hash_raw:mag.info_hash_raw ~peer_id:t.peer_id ~left:0L ()
+                      Tracker.announce_http ?proxy:t.proxy ~net ~clock ~url:tr_url ~info_hash_raw:mag.info_hash_raw ~peer_id:t.peer_id ~left:0L ()
                   in
                   match res with Ok ps -> ps | Error _ -> [])
                 effective_trackers
             in
             let dht_peers =
-              Dht.find_peers ~net ~clock ~info_hash_raw:mag.info_hash_raw
-                ~log:(fun msg -> push_log t ("Magnet DHT: " ^ msg))
-                ()
+              if t.proxy <> None then []
+              else
+                Dht.find_peers ~net ~clock ~info_hash_raw:mag.info_hash_raw
+                  ~log:(fun msg -> push_log t ("Magnet DHT: " ^ msg))
+                  ()
             in
             let all_peers =
               List.fold_left (fun acc ep -> if List.mem ep acc then acc else acc @ [ ep ]) trk_peers dht_peers
@@ -986,8 +1004,15 @@ module Engine = struct
             let u = Uri.of_string rss_url in
       let h = Option.value ~default:"" (Uri.host u) in
       if h = "" || String.lowercase_ascii h = "localhost" || Security.Blocklist.is_private_or_loopback_ip h then failwith ("SSRF blocked RSS host: " ^ h);
-      let cmd = Printf.sprintf "/usr/bin/curl -fsS --proto =http,https --max-time 8 %s" (Filename.quote rss_url) in
-            let ic = Unix.open_process_in cmd in
+      let extra =
+        match t.proxy with
+        | Some px ->
+            let auth_args = match px.auth with Socks5.No_auth -> [] | Socks5.User_pass { username; password } -> [ "--proxy-user"; username ^ ":" ^ password ] in
+            [ "--socks5-hostname"; Printf.sprintf "%s:%d" px.host px.port ] @ auth_args
+        | None -> []
+      in
+      let args = Array.of_list ([ "/usr/bin/curl"; "-fsS"; "--proto"; "=http,https"; "--max-redirs"; "0"; "--max-time"; "8" ] @ extra @ [ "--"; rss_url ]) in
+      let ic = Unix.open_process_args_in "/usr/bin/curl" args in
             Fun.protect ~finally:(fun () -> ignore (Unix.close_process_in ic)) (fun () -> In_channel.input_all ic))
       in
       let matches = Creator.filter_rss_items ~pattern (Creator.parse_rss_items xml) in

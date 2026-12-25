@@ -1,4 +1,4 @@
 (executable
  (name torrentd)
  (public_name torrentd)
- (libraries torrent_core eio eio_main unix))
+ (libraries torrent_core eio eio_main unix mirage-crypto-rng.unix))

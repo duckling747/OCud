@@ -134,38 +134,61 @@ let race_addrs ~clock fn addrs =
 
       | Error e -> Error (String.concat " | " (e :: !errs)))
 
-let announce_http ?(allow_private = false) ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
+let dial_via_socks5 ~sw ~net ~clock (px : Socks5.proxy_config) ~dest_host ~dest_port =
+  let paddrs = Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int px.port) net px.host) in
+  match paddrs with
+  | [] -> Error "SOCKS5 proxy DNS failed"
+  | paddr :: _ -> (
+      let pflow = Eio.Time.with_timeout_exn clock 4.0 (fun () -> Eio.Net.connect ~sw net paddr) in
+      match Socks5.handshake_on_flow ~auth:px.auth ~dest_host ~dest_port pflow with
+      | Ok () -> Ok (pflow :> Eio.Flow.two_way_ty Eio.Resource.t)
+      | Error e -> Eio.Flow.close pflow; Error e)
+
+let announce_http ?proxy ?(allow_private = false) ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
   let uri = Uri.of_string url in
   match Uri.host uri with
   | None -> Error "HTTP tracker missing host"
   | Some host ->
       let port = match Uri.port uri with Some p -> p | None -> 80 in
       let req = build_http_request ~event ~host ~port ~path:(Uri.path uri) ~info_hash_raw ~peer_id ~left () in
-      let addrs =
-        try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host)
-        with _ -> []
-      in
-      let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private (sockaddr_ip a))) addrs in
-      if is_forbidden_tracker ~allow_private host || addrs = [] then Error ("[SSRF/DNS] blocked or failed for " ^ host)
+      if is_forbidden_tracker ~allow_private host then Error ("[SSRF] blocked host " ^ host)
       else
-        race_addrs ~clock
-          (fun addr ->
-            let label = Fmt.str "%a" Eio.Net.Sockaddr.pp addr in
-            Eio.Switch.run @@ fun sw ->
-            let conn_res =
-              try Ok (Eio.Time.with_timeout_exn clock 3.5 (fun () -> Eio.Net.connect ~sw net addr))
-              with
-              | Eio.Time.Timeout -> Error (Printf.sprintf "[CONNECT %s] timed out (3.5s)" label)
-              | exn -> Error (Printf.sprintf "[CONNECT %s] %s" label (Printexc.to_string exn))
+        match proxy with
+        | Some px -> (
+            try
+              Eio.Switch.run @@ fun sw ->
+              match dial_via_socks5 ~sw ~net ~clock px ~dest_host:host ~dest_port:port with
+              | Error e -> Error e
+              | Ok flow -> Eio.Flow.copy_string req flow; read_http_stream ~clock flow
+            with exn -> Error ("[SOCKS5 HTTP] " ^ Printexc.to_string exn))
+        | None ->
+            let addrs =
+              try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host)
+              with _ -> []
             in
-            match conn_res with
-            | Error e -> Error e
-            | Ok flow ->
-                Eio.Flow.copy_string req flow;
-                read_http_stream ~clock flow)
-          addrs
+            let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private (sockaddr_ip a))) addrs in
+            if addrs = [] then Error ("[SSRF/DNS] blocked or failed for " ^ host)
+            else
+              race_addrs ~clock
+                (fun addr ->
+                  let label = Fmt.str "%a" Eio.Net.Sockaddr.pp addr in
+                  Eio.Switch.run @@ fun sw ->
+                  let conn_res =
+                    try Ok (Eio.Time.with_timeout_exn clock 3.5 (fun () -> Eio.Net.connect ~sw net addr))
+                    with
+                    | Eio.Time.Timeout -> Error (Printf.sprintf "[CONNECT %s] timed out (3.5s)" label)
+                    | exn -> Error (Printf.sprintf "[CONNECT %s] %s" label (Printexc.to_string exn))
+                  in
+                  match conn_res with
+                  | Error e -> Error e
+                  | Ok flow -> Eio.Flow.copy_string req flow; read_http_stream ~clock flow)
+                addrs
 
-let announce_udp ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
+let rand_int32 () = Cstruct.BE.get_uint32 (Cstruct.of_string (Mirage_crypto_rng.generate 4)) 0
+
+let announce_udp ?proxy ?(allow_private = false) ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~left () =
+  if Option.is_some proxy then Error "UDP tracker disabled under SOCKS5 proxy to prevent IP leak"
+  else
   let uri = Uri.of_string url in
   match (Uri.host uri, Uri.port uri) with
   | Some host, Some port ->
@@ -173,8 +196,8 @@ let announce_udp ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~
         try Eio.Time.with_timeout_exn clock 3.0 (fun () -> Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host)
         with _ -> []
       in
-      let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private:false (sockaddr_ip a))) addrs in
-      if is_forbidden_tracker ~allow_private:false host || addrs = [] then Error ("[UDP SSRF/DNS] blocked or failed for " ^ host)
+      let addrs = List.filter (fun a -> not (is_forbidden_tracker ~allow_private (sockaddr_ip a))) addrs in
+      if is_forbidden_tracker ~allow_private host || addrs = [] then Error ("[UDP SSRF/DNS] blocked or failed for " ^ host)
       else
         race_addrs ~clock
           (function
@@ -185,7 +208,7 @@ let announce_udp ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~
                       Eio.Switch.run @@ fun sw ->
                       let family = Eio.Net.Ipaddr.fold ~v4:(fun _ -> `UdpV4) ~v6:(fun _ -> `UdpV6) ip in
                       let sock = Eio.Net.datagram_socket ~sw net family in
-                      let tx_id = Random.int32 Int32.max_int in
+                      let tx_id = rand_int32 () in
                       let conn_req = Cstruct.create 16 in
                       Cstruct.BE.set_uint64 conn_req 0 0x41727101980L;
                       Cstruct.BE.set_uint32 conn_req 8 0l;
@@ -203,7 +226,7 @@ let announce_udp ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~
                           let ann_req = Cstruct.create 98 in
                           Cstruct.BE.set_uint64 ann_req 0 conn_id;
                           Cstruct.BE.set_uint32 ann_req 8 1l;
-                          let tx2 = Random.int32 Int32.max_int in
+                          let tx2 = rand_int32 () in
                           Cstruct.BE.set_uint32 ann_req 12 tx2;
                           Cstruct.blit_from_string info_hash_raw 0 ann_req 16 20;
                           Cstruct.blit_from_string peer_id 0 ann_req 36 20;
@@ -213,7 +236,7 @@ let announce_udp ?(event = "started") ~net ~clock ~url ~info_hash_raw ~peer_id ~
                           let ev_code = match event with "completed" -> 1l | "stopped" -> 3l | "started" -> 2l | _ -> 0l in
                           Cstruct.BE.set_uint32 ann_req 80 ev_code;
                           Cstruct.BE.set_uint32 ann_req 84 0l;
-                          Cstruct.BE.set_uint32 ann_req 88 (Random.int32 Int32.max_int);
+                          Cstruct.BE.set_uint32 ann_req 88 (rand_int32 ());
                           Cstruct.BE.set_uint32 ann_req 92 50l;
                           Cstruct.BE.set_uint16 ann_req 96 60006;
                           Eio.Net.send sock ~dst:target_addr [ ann_req ];
@@ -254,7 +277,7 @@ let resolve_v4_v6_ips host =
            | Unix.ADDR_UNIX _ -> None)
   with _ -> []
 
-let announce_https ?(allow_private = false) ?(event = "started") ~url ~info_hash_raw ~peer_id ~left () =
+let announce_https ?proxy ?(allow_private = false) ?(event = "started") ~url ~info_hash_raw ~peer_id ~left () =
   let sep = if String.contains url '?' then "&" else "?" in
   let full_url =
     Printf.sprintf "%s%sinfo_hash=%s&peer_id=%s&port=60006&uploaded=0&downloaded=0&left=%Ld&compact=1%s"
@@ -264,12 +287,23 @@ let announce_https ?(allow_private = false) ?(event = "started") ~url ~info_hash
     Eio_unix.run_in_systhread (fun () ->
         let uri = Uri.of_string full_url in
         let host = Option.value ~default:"" (Uri.host uri) in
-        let resolved = if host = "" then [] else resolve_v4_v6_ips host in
+        let port = Option.value ~default:443 (Uri.port uri) in
+        let resolved = if proxy <> None || host = "" then [] else resolve_v4_v6_ips host in
         let has_forbidden_ip = List.exists (is_forbidden_tracker ~allow_private) resolved in
         if Uri.scheme uri <> Some "https" || host = "" || is_forbidden_tracker ~allow_private host || has_forbidden_ip then
           Error ("SSRF blocked HTTPS tracker: " ^ host)
         else
-          let args = [| "/usr/bin/curl"; "-fsS"; "--proto"; "=https"; "--max-redirs"; "0"; "--max-time"; "6"; "--"; full_url |] in
+          let extra =
+            match proxy with
+            | Some (px : Socks5.proxy_config) ->
+                let auth_args = match px.auth with Socks5.No_auth -> [] | Socks5.User_pass { username; password } -> [ "--proxy-user"; username ^ ":" ^ password ] in
+                [ "--socks5-hostname"; Printf.sprintf "%s:%d" px.host px.port ] @ auth_args
+            | None -> (
+                match resolved with
+                | ip :: _ -> [ "--resolve"; Printf.sprintf "%s:%d:%s" host port ip ]
+                | [] -> [])
+          in
+          let args = Array.of_list ([ "/usr/bin/curl"; "-fsS"; "--proto"; "=https"; "--max-redirs"; "0"; "--max-time"; "6" ] @ extra @ [ "--"; full_url ]) in
           let ic = Unix.open_process_args_in "/usr/bin/curl" args in
           Fun.protect
             ~finally:(fun () -> ignore (Unix.close_process_in ic))
