@@ -4,12 +4,16 @@ type bucket = {
   mutable last_refill : float;
 }
 
+let clamp_rate max_kbps =
+  if max_kbps <= 0 then 0.0
+  else float_of_int (min max_kbps 10_000_000) *. 1024.0
+
 let create_bucket ~max_kbps =
-  let rate = if max_kbps <= 0 then 0.0 else float_of_int max_kbps *. 1024.0 in
+  let rate = clamp_rate max_kbps in
   { rate_bytes_per_sec = rate; tokens = rate; last_refill = 0.0 }
 
 let set_limit_kbps b max_kbps =
-  let rate = if max_kbps <= 0 then 0.0 else float_of_int max_kbps *. 1024.0 in
+  let rate = clamp_rate max_kbps in
   b.rate_bytes_per_sec <- rate;
   b.tokens <- min b.tokens rate
 
@@ -40,6 +44,8 @@ type peer_stat = {
 }
 
 let select_unchoked_peers ~slots ~optimistic_addr peers =
+  if slots <= 0 then []
+  else
   let interested_peers = List.filter (fun p -> p.interested) peers in
   let sorted = List.sort (fun a b -> Float.compare b.rate_kbps a.rate_kbps) interested_peers in
   let regular_slots = max 1 (slots - 1) in

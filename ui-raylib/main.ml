@@ -10,9 +10,15 @@ let default_socket_path () =
         Filename.concat (Filename.concat (Filename.concat home ".local") "state") "ocud"
   in
   let rec mkdir_p p =
-    if p <> "" && p <> "/" && not (Sys.file_exists p) then begin
-      mkdir_p (Filename.dirname p);
-      try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+    if p <> "" && p <> "/" && p <> "." then begin
+      match (try Some (Unix.lstat p) with Unix.Unix_error _ -> None) with
+      | Some { Unix.st_kind = Unix.S_LNK; _ } -> failwith ("Refusing symlinked socket dir: " ^ p)
+      | Some { Unix.st_kind = Unix.S_DIR; _ } -> ()
+      | Some _ -> failwith ("Socket path component is not a directory: " ^ p)
+      | None ->
+          mkdir_p (Filename.dirname p);
+          (try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+          (try Unix.chmod p 0o700 with _ -> ())
     end
   in
   mkdir_p base;

@@ -26,12 +26,17 @@ let max_inbound_total = 64
 let max_inbound_per_ip = 2
 
 let rec ensure_private_dir p =
-  if p <> "" && p <> "/" && p <> "." && not (Sys.file_exists p) then begin
-    ensure_private_dir (Filename.dirname p);
-    try
-      Unix.mkdir p 0o700;
-      Unix.chmod p 0o700
-    with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+  if p <> "" && p <> "/" && p <> "." then begin
+    let st_opt = try Some (Unix.lstat p) with Unix.Unix_error _ -> None in
+    match st_opt with
+    | Some { Unix.st_kind = Unix.S_LNK; _ } ->
+        failwith ("Security block: symlink detected at directory path " ^ p)
+    | Some { Unix.st_kind = Unix.S_DIR; _ } -> ()
+    | Some _ -> failwith ("Path exists and is not a directory: " ^ p)
+    | None ->
+        ensure_private_dir (Filename.dirname p);
+        (try Unix.mkdir p 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+        (try Unix.chmod p 0o700 with _ -> ())
   end
 
 let normalize_ip addr =
@@ -66,22 +71,30 @@ let accept_inbound_guarded ~clock engine ~remote_addr flow =
       (fun () -> Engine.handle_inbound_peer ~clock engine ~remote_addr flow)
   end
 
+let cancel_peer_listener = ref (fun () -> ())
+
 let start_peer_listener ~sw ~env engine port =
-  try
-    let peer_sock =
-      Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:64 (`Tcp (Eio.Net.Ipaddr.V6.any, port))
-    in
-    Printf.printf "[torrentd] Dual-stack Peer Wire listener bound on [::]:%d (max_conn=%d, per_ip=%d)\n%!"
-      port max_inbound_total max_inbound_per_ip;
-    Eio.Fiber.fork ~sw (fun () ->
-        while true do
-          Eio.Net.accept_fork peer_sock ~sw
-            ~on_error:(fun _ -> ())
-            (fun flow addr ->
-              let remote_addr = Format.asprintf "%a" Eio.Net.Sockaddr.pp addr in
-              accept_inbound_guarded ~clock:(Eio.Stdenv.clock env) engine ~remote_addr flow)
-        done)
-  with exn -> Printf.eprintf "[torrentd] Peer port %d bind note: %s\n%!" port (Printexc.to_string exn)
+  (!cancel_peer_listener) ();
+  Eio.Fiber.fork ~sw (fun () ->
+      try
+        Eio.Switch.run (fun listener_sw ->
+            cancel_peer_listener := (fun () -> try Eio.Switch.fail listener_sw Exit with _ -> ());
+            let peer_sock =
+              Eio.Net.listen env#net ~sw:listener_sw ~reuse_addr:true ~backlog:64 (`Tcp (Eio.Net.Ipaddr.V6.any, port))
+            in
+            Printf.printf "[torrentd] Dual-stack Peer Wire listener bound on [::]:%d (max_conn=%d, per_ip=%d)\n%!"
+              port max_inbound_total max_inbound_per_ip;
+            while true do
+              Eio.Net.accept_fork peer_sock ~sw:listener_sw
+                ~on_error:(fun _ -> ())
+                (fun flow addr ->
+                  let remote_addr = Format.asprintf "%a" Eio.Net.Sockaddr.pp addr in
+                  accept_inbound_guarded ~clock:(Eio.Stdenv.clock env) engine ~remote_addr flow)
+            done)
+      with
+
+      | Exit | Eio.Cancel.Cancelled _ -> ()
+      | exn -> Printf.eprintf "[torrentd] Peer port %d bind note: %s\n%!" port (Printexc.to_string exn))
 
 let handle_client ~sw ~env ~dl_path_str engine flow _addr =
   let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in

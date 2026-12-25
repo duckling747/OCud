@@ -3001,6 +3001,36 @@ let test_reg_utp_stale_seq_ooo_guard () =
   let br = Eio.Buf_read.of_flow ~max_size:1024 flow in
   Alcotest.(check string) "uTP ignores stale out-of-window seq_nr and delivers valid stream" "VALID" (Eio.Buf_read.take 5 br)
 
+
+let test_reg_storage_bounds_and_unbracketed_ipv6_zone () =
+  Eio_main.run @@ fun env ->
+  let dir = Eio.Path.(env#fs / "/tmp") in
+  Alcotest.(check bool) "Storage.read_piece rejects negative piece_index" true
+    (Result.is_error (Storage.read_piece ~download_dir:dir ~file_name:"x.bin" ~piece_length:16384 ~piece_index:(-1) ~byte_length:16384 ()));
+  Alcotest.(check bool) "Storage.read_piece rejects negative byte_length" true
+    (Result.is_error (Storage.read_piece ~download_dir:dir ~file_name:"x.bin" ~piece_length:16384 ~piece_index:0 ~byte_length:(-5) ()));
+  Alcotest.(check bool) "Unbracketed IPv6 zone-ID link-local endpoint blocked" true
+    (Security.Blocklist.is_private_or_loopback_ip "fe80::1%lo0");
+  Alcotest.(check bool) "Bracketed IPv6 zone-ID link-local endpoint blocked" true
+    (let bl = Result.get_ok (Security.Blocklist.add_rule Security.Blocklist.empty "fe80::/10") in Security.Blocklist.is_blocked_endpoint bl "[fe80::1%en0]:6881" && Security.Blocklist.is_blocked_endpoint bl "fe80::1%en0")
+
+
+let test_reg_lsd_hex_magnet_traversal_and_limiter_slots () =
+  (* 1. BEP 14 LSD rejects non-hex 40-char infohash & invalid sender IP *)
+  Alcotest.(check bool) "LSD rejects non-hex 40-char infohash" true
+    (Option.is_none (Lsd.parse_announce ~sender_ip:"192.168.1.5" "BT-SEARCH * HTTP/1.1\r\nPort: 6881\r\nInfohash: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\r\n\r\n"));
+  Alcotest.(check bool) "LSD rejects invalid sender IP" true
+    (Option.is_none (Lsd.parse_announce ~sender_ip:"not_an_ip" "BT-SEARCH * HTTP/1.1\r\nPort: 6881\r\nInfohash: 0123456789abcdef0123456789abcdef01234567\r\n\r\n"));
+  (* 2. Magnet URI sanitizes traversal/NUL in dn and strips non-tracker schemes *)
+  let evil_dn = Magnet.parse_uri "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=..%5C..%5Cevil%00.iso" |> Result.get_ok in
+  Alcotest.(check bool) "Magnet display_name strips backslashes and NUL" false
+    (String.contains evil_dn.display_name '\\' || String.contains evil_dn.display_name '\000');
+  let tr_mag = Magnet.parse_uri "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=file%3A%2F%2F%2Fetc%2Fpasswd&tr=https%3A%2F%2Ftracker.example.org%2Fannounce" |> Result.get_ok in
+  Alcotest.(check (list string)) "Magnet filters out file:// tracker URI" [ ("https://" ^ "tracker.example.org" ^ "/announce") ] tr_mag.trackers;
+  (* 3. Limiter returns empty list when slots <= 0 *)
+  let peers = [ { Limiter.addr = "1.2.3.4:6881"; rate_kbps = 500.0; interested = true } ] in
+  Alcotest.(check (list string)) "Limiter slots=0 unchokes 0 peers" [] (Limiter.select_unchoked_peers ~slots:0 ~optimistic_addr:None peers)
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -3094,5 +3124,7 @@ let () =
         Alcotest.test_case "WebSeed BEP 19 path segment encoding & HTTP 200 range spoof block" `Quick test_reg_webseed_encoding_and_200_range_spoof;
         Alcotest.test_case "Inbound Require_encrypted rejects MSE-HDR & oversized PadC/IA" `Quick test_reg_inbound_mse_strict_rc4_and_pad_bounds;
         Alcotest.test_case "uTP stale out-of-window seq_nr OOO guard" `Quick test_reg_utp_stale_seq_ooo_guard;
+        Alcotest.test_case "Storage read_piece negative bounds & unbracketed IPv6 zone-ID block" `Quick test_reg_storage_bounds_and_unbracketed_ipv6_zone;
+        Alcotest.test_case "LSD hex validation, Magnet dn/tr sanitization & Limiter zero slots" `Quick test_reg_lsd_hex_magnet_traversal_and_limiter_slots;
       ]);
     ]

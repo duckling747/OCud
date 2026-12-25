@@ -173,8 +173,9 @@ module Blocklist = struct
       | Some idx -> is_blocked_ip t (String.sub s 1 (idx - 1))
       | None -> false
     else
-      match Ipaddr.of_string s with
-      | Ok _ -> is_blocked_ip t s
+      let no_zone = match String.index_opt s '%' with Some z -> String.sub s 0 z | None -> s in
+      match Ipaddr.of_string no_zone with
+      | Ok _ -> is_blocked_ip t no_zone
       | Error _ -> (
           match String.rindex_opt s ':' with
           | None -> is_blocked_ip t s

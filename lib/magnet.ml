@@ -84,15 +84,31 @@ let parse_uri raw_uri =
           | Error e -> Error e
           | Ok info_hash_raw ->
               let info_hash_hex = Digestif.SHA1.(of_raw_string info_hash_raw |> to_hex) in
+              let fallback_name = "magnet-" ^ String.sub info_hash_hex 0 12 in
               let display_name =
                 match List.assoc_opt "dn" params with
-                | Some (n :: _) when String.trim n <> "" -> Filename.basename (Uri.pct_decode n)
-                | _ -> "magnet-" ^ String.sub info_hash_hex 0 12
+                | Some (n :: _) ->
+                    let decoded = Uri.pct_decode n in
+                    let cleaned =
+                      String.map (function '/' | '\\' | '\000' -> '_' | c -> c) decoded |> String.trim
+                    in
+                    if cleaned = "" || cleaned = "." || cleaned = ".." then fallback_name else cleaned
+                | _ -> fallback_name
               in
               let trackers =
-                match List.assoc_opt "tr" params with
-                | Some trs -> List.map Uri.pct_decode trs
-                | None -> []
+                let all_trs =
+                  List.filter_map (fun (k, vs) -> if k = "tr" then Some vs else None) params
+                  |> List.flatten
+                in
+                List.filter_map
+                  (fun raw_tr ->
+                    let u = Uri.pct_decode raw_tr |> String.trim in
+                    if String.starts_with ~prefix:"http://" u
+                       || String.starts_with ~prefix:"https://" u
+                       || String.starts_with ~prefix:"udp://" u
+                    then Some u
+                    else None)
+                  all_trs
               in
               Ok { info_hash_raw; info_hash_hex; display_name; trackers }))
   | _ -> Error "URI must start with magnet:"
