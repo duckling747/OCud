@@ -2429,6 +2429,115 @@ let test_tx_bep52_v2_sha256_storage_and_inbound_utp_accept () =
           Alcotest.(check bool) "Utp.accept replies with St_state SYN-ACK" true (ack_h.ptype = Utp.St_state && ack_h.ack_nr = 1)
       | Error e -> Alcotest.fail ("Invalid SYN-ACK packet: " ^ e))
 
+let test_adv_socks5_zero_leak_and_tunneled_http () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let px = { Socks5.host = "127.0.0.1"; port = 19050; auth = Socks5.No_auth } in
+  let ih = String.make 20 '\xab' in
+  let pid = "-ML0100-123456789012" in
+  let udp_res =
+    Tracker.announce_udp ~proxy:px ~net:env#net ~clock:env#clock
+      ~url:"udp://127.0.0.1:9999/announce" ~info_hash_raw:ih ~peer_id:pid ~left:1024L ()
+  in
+  Alcotest.(check bool) "UDP tracker blocked when SOCKS5 proxy active" true (Result.is_error udp_res);
+  let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:4 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let px_port = match Eio.Net.listening_addr sock with `Tcp (_, p) -> p | _ -> failwith "no port" in
+  let tunneled_host = ref "" in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork sock ~sw ~on_error:(fun _ -> ()) (fun flow _ ->
+          let br = Eio.Buf_read.of_flow ~max_size:4096 flow in
+          let _greet = Eio.Buf_read.take 3 br in
+          Eio.Flow.copy_string "\x05\x00" flow;
+          ignore (Eio.Buf_read.take 4 br);
+          let hlen = Char.code (Eio.Buf_read.take 1 br).[0] in
+          tunneled_host := Eio.Buf_read.take hlen br;
+          ignore (Eio.Buf_read.take 2 br);
+          Eio.Flow.copy_string "\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50" flow;
+          ignore (Eio.Buf_read.line br);
+          let body = Bencode.encode (Bencode.Dict [ ("peers", Bencode.Bytes "\x01\x02\x03\x04\x1a\xe1") ]) in
+          let resp = Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" (String.length body) body in
+          Eio.Flow.copy_string resp flow));
+  let px_live = { Socks5.host = "127.0.0.1"; port = px_port; auth = Socks5.No_auth } in
+  let http_res =
+    Tracker.announce_http ~proxy:px_live ~net:env#net ~clock:env#clock
+      ~url:("http://" ^ "tracker.example.invalid/announce") ~info_hash_raw:ih ~peer_id:pid ~left:1024L ()
+  in
+  Alcotest.(check string) "SOCKS5 remote DNS received hostname" "tracker.example.invalid" !tunneled_host;
+  Alcotest.(check (list string)) "HTTP tracker tunneled through SOCKS5" [ "1.2.3.4:6881" ] (Result.get_ok http_res)
+
+let test_adv_framed_ipc_injection_immunity () =
+  let evil_path = "/tmp/my dir/evil\nPAUSE\r\nREMOVE\x00.torrent" in
+  let frame = Ipc.encode_framed_cmd [ "LOAD"; evil_path ] in
+  Alcotest.(check bool) "Framed command starts with B" true (String.starts_with ~prefix:"B" frame);
+  let len = int_of_string (String.sub frame 1 8) in
+  let payload = String.sub frame 9 len in
+  match Ipc.decode_framed_cmd payload with
+  | Ok [ "LOAD"; decoded_path ] ->
+      Alcotest.(check string) "Newlines and NUL preserved safely as single arg" evil_path decoded_path
+  | _ -> Alcotest.fail "Framed IPC failed to decode injection payload safely"
+
+let test_adv_symlink_read_and_write_escape_block () =
+  Eio_main.run @@ fun env ->
+  let tmp = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "ocud_sym_%d" (Random.int 1_000_000)) in
+  Unix.mkdir tmp 0o700;
+  let secret_file = Filename.concat tmp "host_secret.txt" in
+  let oc = open_out_bin secret_file in
+  output_string oc "TOP_SECRET_KEY_MATERIAL_12345678";
+  close_out oc;
+  let dl_dir = Filename.concat tmp "downloads" in
+  Unix.mkdir dl_dir 0o700;
+  Unix.symlink secret_file (Filename.concat dl_dir "leak.bin");
+  let base = Eio.Path.(env#fs / dl_dir) in
+  let read_res =
+    Storage.read_piece ~download_dir:base ~file_name:"leak.bin" ~piece_length:32 ~piece_index:0 ~byte_length:32 ()
+  in
+  Alcotest.(check bool) "Symlink read blocked" true (Result.is_error read_res);
+  let data = String.make 32 'A' in
+  let sha1 = Digestif.SHA1.(digest_string data |> to_raw_string) in
+  let write_res =
+    Storage.write_verified_piece ~download_dir:base ~file_name:"leak.bin" ~piece_length:32 ~piece_index:0 ~expected_sha1_raw:sha1 ~data ()
+  in
+  Alcotest.(check bool) "Symlink write blocked" true (Result.is_error write_res)
+
+
+let test_adv_extended_ssrf_and_dht_flood () =
+  let blocked_ips = [ "100.64.0.1"; "100.127.255.254"; "224.0.0.1"; "239.255.255.250"; "240.0.0.1"; "ff02::1"; "::" ] in
+  List.iter
+    (fun ip ->
+      Alcotest.(check bool) ("SSRF blocked: " ^ ip) true (Security.Blocklist.is_private_or_loopback_ip ip))
+    blocked_ips;
+  let tbl = Dht.create_routing_table ~self_id:(String.make 20 '\x11') in
+  let ping = Bencode.encode (Bencode.Dict [ ("a", Bencode.Dict [ ("id", Bencode.Bytes (String.make 20 '\x22')) ]); ("q", Bencode.Bytes "ping"); ("t", Bencode.Bytes "aa"); ("y", Bencode.Bytes "q") ]) in
+  let replies = ref 0 in
+  for _ = 1 to 20 do
+    match Dht.handle_incoming_packet ~table:tbl ~secret:"sec" ~peers_for_hash:(fun _ -> []) ~on_announce:(fun ~info_hash:_ ~ip:_ ~port:_ -> ()) ~sender_ip:"198.51.100.77" ~sender_port:6881 ping with
+    | Some _ -> incr replies
+    | None -> ()
+  done;
+  Alcotest.(check bool) "DHT per-IP rate limiter throttled flood (<=12)" true (!replies <= 12 && !replies > 0)
+
+let test_adv_raw_info_slice_noncanonical_parity () =
+  let piece_data = "HELLO_WORLD_RAW_INFO_SLICE_TEST!" in
+  let p_hash = Digestif.SHA1.(digest_string piece_data |> to_raw_string) in
+  (* Intentionally unsorted info dict keys: 'pieces', 'piece length', 'name', 'length' *)
+  let unsorted_info =
+    Printf.sprintf "d6:pieces20:%s12:piece lengthi32e4:name8:test.bin6:lengthi32ee" p_hash
+  in
+  let expected_ih = Digestif.SHA1.(digest_string unsorted_info |> to_hex) in
+  let raw_torrent = Printf.sprintf "d8:announce22:http://example.invalid4:info%se" unsorted_info in
+  match Metainfo.parse_torrent raw_torrent with
+  | Error e -> Alcotest.fail ("Failed to parse non-canonical info dict: " ^ e)
+  | Ok meta ->
+      Alcotest.(check string) "Exact raw info slice SHA-1 preserved" expected_ih meta.info_hash_hex
+
+let test_adv_bep52_v2_merkle_tree_parity () =
+  let h s = Digestif.SHA256.(digest_string s |> to_raw_string) in
+  let l0 = h "block0" and l1 = h "block1" and l2 = h "block2" in
+  let z = String.make 32 '\x00' in
+  let expected_3 = h (h (l0 ^ l1) ^ h (l2 ^ z)) in
+  Alcotest.(check string) "BEP 52 3-leaf Merkle tree matches zero-padded SHA-256 root" expected_3 (V2.compute_merkle_root [ l0; l1; l2 ])
+
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -2487,5 +2596,18 @@ let () =
           Alcotest.test_case "Stateful BEP 29 uTP stream & MSE key exchange over UDP" `Quick test_tx_utp_stream_mse_e2e;
           Alcotest.test_case "Full Engine E2E tracker -> MSE peer -> SHA-1 verify -> restore_session" `Quick test_tx_e2e_full_swarm_download_and_resume;
         ]);
-      ("Adversarial Hardening", [ Alcotest.test_case "SSRF, wire overflow & multi-swarm routing" `Quick test_security_audit_regressions; Alcotest.test_case "SSRF scheme block, IPC size cap & malformed frame rejection" `Quick test_adversarial_security_hardening; Alcotest.test_case "cloud-metadata SSRF, backslash/NUL traversal & 2GB OOM frame defense" `Quick test_ultimate_security_invariants; Alcotest.test_case "OOB piece index, Bencode malleability, symlink escape & Slowloris defense" `Quick test_cve_class_edge_cases; Alcotest.test_case "zero piece-length, LSD spoofing, DH edge keys & concurrent fiber stress" `Quick test_final_boundary_invariants ]);
+
+      ("Adversarial Hardening", [
+        Alcotest.test_case "SSRF, wire overflow & multi-swarm routing" `Quick test_security_audit_regressions;
+        Alcotest.test_case "SSRF scheme block, IPC size cap & malformed frame rejection" `Quick test_adversarial_security_hardening;
+        Alcotest.test_case "cloud-metadata SSRF, backslash/NUL traversal & 2GB OOM frame defense" `Quick test_ultimate_security_invariants;
+        Alcotest.test_case "OOB piece index, Bencode malleability, symlink escape & Slowloris defense" `Quick test_cve_class_edge_cases;
+        Alcotest.test_case "zero piece-length, LSD spoofing, DH edge keys & concurrent fiber stress" `Quick test_final_boundary_invariants;
+        Alcotest.test_case "SOCKS5 zero-leak UDP suppression & tunneled HTTP tracker" `Quick test_adv_socks5_zero_leak_and_tunneled_http;
+        Alcotest.test_case "Framed Bencode IPC newline/NUL injection immunity" `Quick test_adv_framed_ipc_injection_immunity;
+        Alcotest.test_case "Storage symlink read & write exfiltration block" `Quick test_adv_symlink_read_and_write_escape_block;
+        Alcotest.test_case "Extended CGNAT/multicast SSRF & DHT KRPC flood rate limiter" `Quick test_adv_extended_ssrf_and_dht_flood;
+        Alcotest.test_case "Non-canonical raw info-hash slice parity (libtorrent/Transmission)" `Quick test_adv_raw_info_slice_noncanonical_parity;
+        Alcotest.test_case "BEP 52 v2 SHA-256 Merkle tree zero-padding parity" `Quick test_adv_bep52_v2_merkle_tree_parity;
+      ]);
     ]
