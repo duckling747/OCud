@@ -2538,6 +2538,93 @@ let test_adv_bep52_v2_merkle_tree_parity () =
   Alcotest.(check string) "BEP 52 3-leaf Merkle tree matches zero-padded SHA-256 root" expected_3 (V2.compute_merkle_root [ l0; l1; l2 ])
 
 
+
+let test_adv_bep9_metadata_bomb_defense () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let ih = String.make 20 '\xde' in
+  let ih_hex = Digestif.SHA1.(of_raw_string ih |> to_hex) in
+  let sock = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:2 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let port = match Eio.Net.listening_addr sock with `Tcp (_, p) -> p | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork sock ~sw ~on_error:(fun _ -> ()) (fun flow _addr ->
+          match Wire.accept_inbound ~policy:Allow_plaintext ~info_hash_raw:ih ~peer_id:"-qB5000-bomb00000001" flow with
+          | Error _ -> ()
+          | Ok (ch, _, _) ->
+              ignore (Wire.read_msg ch);
+              let bomb_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict [ ("ut_metadata", Bencode.Int 1L) ]); ("metadata_size", Bencode.Int 1073741824L) ]) in
+              Wire.send_msg ch (Wire.Extended { ext_id = 0; payload = bomb_hs });
+              Eio.Flow.close flow));
+  let eng = Engine.create ~download_dir:Eio.Path.(env#fs / "/tmp") in
+  Engine.cycle_encryption_policy eng;
+  Engine.cycle_encryption_policy eng;
+  let res =
+    Engine.fetch_ut_metadata_from_peer ~net:env#net ~clock:env#clock eng
+      ~info_hash_raw:ih ~expected_hex:ih_hex (Printf.sprintf "127.0.0.1:%d" port)
+  in
+  Alcotest.(check bool) "1GB BEP 9 metadata_size bomb rejected without OOM" true (Option.is_none res)
+
+let test_adv_pex_and_tracker_bogon_filtering () =
+  let open Bencode in
+  let pex =
+    encode
+      (Dict
+         [
+           ("added", Bytes "\x7f\x00\x00\x01\x1a\xe1\xa9\xfe\xa9\xfe\x00\x50\x08\x08\x08\x08\x1a\xe1");
+           ("added6", Bytes "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1");
+         ])
+  in
+  let parsed = Wire.parse_pex_payload pex in
+  let safe = List.filter (fun ep ->
+      let host = match String.rindex_opt ep ':' with Some i -> let h = String.sub ep 0 i in if String.length h >= 2 && h.[0] = '[' then String.sub h 1 (String.length h - 2) else h | None -> ep in
+      not (Security.Blocklist.is_private_or_loopback_ip host)) parsed in
+  Alcotest.(check (list string)) "Bogons stripped from PEX gossip leaving only public peer" [ "8.8.8.8:6881" ] safe
+
+let test_adv_dht_token_forgery_and_cross_ip_replay () =
+  let tbl = Dht.create_routing_table ~self_id:(String.make 20 '\x10') in
+  let pid = String.make 20 '\x20' and ih = String.make 20 '\x33' in
+  let gp = Dht.build_get_peers_query ~tx_id:"t1" ~node_id:pid ~info_hash:ih in
+  let rep = Option.get (Dht.handle_incoming_packet ~table:tbl ~secret:"top_secret_key" ~peers_for_hash:(fun _ -> []) ~on_announce:(fun ~info_hash:_ ~ip:_ ~port:_ -> ()) ~sender_ip:"203.0.113.10" ~sender_port:6881 gp) in
+  let token =
+    match Result.get_ok (Bencode.parse_bounded ~max_depth:6 ~max_bytes:4096 rep) with
+
+    | Bencode.Dict kvs -> (match List.assoc "r" kvs with Bencode.Dict r -> (match List.assoc "token" r with Bencode.Bytes t -> t | _ -> assert false) | _ -> assert false)
+    | _ -> assert false
+  in
+  let called = ref false in
+  let ann = Dht.build_announce_peer_query ~tx_id:"t2" ~node_id:pid ~info_hash:ih ~port:6881 ~token in
+  let cross_ip_res = Dht.handle_incoming_packet ~table:tbl ~secret:"top_secret_key" ~peers_for_hash:(fun _ -> []) ~on_announce:(fun ~info_hash:_ ~ip:_ ~port:_ -> called := true) ~sender_ip:"203.0.113.11" ~sender_port:6881 ann in
+  Alcotest.(check bool) "Cross-IP DHT token replay rejected" true (Option.is_none cross_ip_res && not !called)
+
+
+let test_adv_multifile_zero_len_spanning_corruption () =
+  Eio_main.run @@ fun env ->
+  let dir = Eio.Path.(env#fs / "/tmp") in
+  let files =
+    [
+      { Metainfo.rel_path = "span_z/f1.bin"; length = 10L; offset = 0L };
+      { Metainfo.rel_path = "span_z/empty.txt"; length = 0L; offset = 10L };
+      { Metainfo.rel_path = "span_z/f2.bin"; length = 10L; offset = 10L };
+      { Metainfo.rel_path = "span_z/f3.bin"; length = 12L; offset = 20L };
+    ]
+  in
+  let good = "0123456789ABCDEFGHIJabcdefghijkl" in
+  let bad = "0123456789ABCDEFGHIJabcdefghijkX" in
+  let sha = Digestif.SHA1.(digest_string good |> to_raw_string) in
+  Alcotest.(check bool) "Corrupted 4-file spanning piece rejected" true
+    (Result.is_error (Storage.write_verified_piece ~download_dir:dir ~files ~file_name:"span_z" ~piece_length:32 ~piece_index:0 ~expected_sha1_raw:sha ~data:bad ()));
+  Alcotest.(check bool) "Valid 4-file spanning piece with 0-byte file succeeds" true
+    (Result.is_ok (Storage.write_verified_piece ~download_dir:dir ~files ~file_name:"span_z" ~piece_length:32 ~piece_index:0 ~expected_sha1_raw:sha ~data:good ()));
+  let reassembled = Result.get_ok (Storage.read_piece ~download_dir:dir ~files ~file_name:"span_z" ~piece_length:32 ~piece_index:0 ~byte_length:32 ()) in
+  Alcotest.(check string) "Spanning piece across 0-byte file reads back identically" good reassembled
+
+let test_adv_utp_malformed_extensions_and_bounds () =
+  (* Packet claiming extension chain next_ext=1 with truncated/oversized extension length *)
+  let pkt = "\x01\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\xff" in
+  Alcotest.(check bool) "Truncated uTP extension chain rejected cleanly without OOB" true (Result.is_error (Utp.decode_packet pkt));
+  let loop_pkt = "\x01\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x01\x00\x01\x00" in
+  ignore (Utp.decode_packet loop_pkt)
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -2609,5 +2696,10 @@ let () =
         Alcotest.test_case "Extended CGNAT/multicast SSRF & DHT KRPC flood rate limiter" `Quick test_adv_extended_ssrf_and_dht_flood;
         Alcotest.test_case "Non-canonical raw info-hash slice parity (libtorrent/Transmission)" `Quick test_adv_raw_info_slice_noncanonical_parity;
         Alcotest.test_case "BEP 52 v2 SHA-256 Merkle tree zero-padding parity" `Quick test_adv_bep52_v2_merkle_tree_parity;
+        Alcotest.test_case "BEP 9 1GB metadata_size bomb OOM defense" `Quick test_adv_bep9_metadata_bomb_defense;
+        Alcotest.test_case "BEP 11 PEX bogon/loopback SSRF gossip filtering" `Quick test_adv_pex_and_tracker_bogon_filtering;
+        Alcotest.test_case "BEP 5 DHT token forgery & cross-IP replay rejection" `Quick test_adv_dht_token_forgery_and_cross_ip_replay;
+        Alcotest.test_case "Multi-file zero-length spanning piece corruption isolation" `Quick test_adv_multifile_zero_len_spanning_corruption;
+        Alcotest.test_case "BEP 29 uTP truncated/looping extension header OOB defense" `Quick test_adv_utp_malformed_extensions_and_bounds;
       ]);
     ]
