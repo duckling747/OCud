@@ -3031,6 +3031,27 @@ let test_reg_lsd_hex_magnet_traversal_and_limiter_slots () =
   let peers = [ { Limiter.addr = "1.2.3.4:6881"; rate_kbps = 500.0; interested = true } ] in
   Alcotest.(check (list string)) "Limiter slots=0 unchokes 0 peers" [] (Limiter.select_unchoked_peers ~slots:0 ~optimistic_addr:None peers)
 
+
+let test_reg_ipc_socket_rcvtimeo_stalled_daemon () =
+  let srv, cli = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  Fun.protect
+    ~finally:(fun () ->
+      (try Unix.close cli with _ -> ());
+      (try Unix.close srv with _ -> ()))
+    (fun () ->
+      Unix.setsockopt_float cli Unix.SO_RCVTIMEO 0.05;
+      Unix.setsockopt_float cli Unix.SO_SNDTIMEO 0.05;
+      let msg = Ipc.encode_framed_cmd [ "GET_STATE" ] in
+      ignore (Unix.write_substring cli msg 0 (String.length msg));
+      let hdr = Bytes.create 8 in
+      let timed_out =
+        try
+          ignore (Unix.read cli hdr 0 8);
+          false
+        with Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) -> true
+      in
+      Alcotest.(check bool) "IPC client socket aborts stalled daemon read via SO_RCVTIMEO" true timed_out)
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -3126,5 +3147,6 @@ let () =
         Alcotest.test_case "uTP stale out-of-window seq_nr OOO guard" `Quick test_reg_utp_stale_seq_ooo_guard;
         Alcotest.test_case "Storage read_piece negative bounds & unbracketed IPv6 zone-ID block" `Quick test_reg_storage_bounds_and_unbracketed_ipv6_zone;
         Alcotest.test_case "LSD hex validation, Magnet dn/tr sanitization & Limiter zero slots" `Quick test_reg_lsd_hex_magnet_traversal_and_limiter_slots;
+        Alcotest.test_case "IPC client socket SO_RCVTIMEO aborts stalled daemon read" `Quick test_reg_ipc_socket_rcvtimeo_stalled_daemon;
       ]);
     ]

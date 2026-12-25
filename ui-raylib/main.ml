@@ -41,6 +41,8 @@ let text_muted = Color.create 168 148 130 255
 
 let connect_daemon () =
   let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  Unix.setsockopt_float fd Unix.SO_RCVTIMEO 2.0;
+  Unix.setsockopt_float fd Unix.SO_SNDTIMEO 2.0;
   Unix.connect fd (Unix.ADDR_UNIX socket_path);
   fd
 
@@ -170,7 +172,20 @@ let () =
   let ipc_mu = Mutex.create () in
   let cmd_queue : string Queue.t = Queue.create () in
   let running = ref true in
-  let last_snap = ref (send_and_recv fd "GET_STATE") in
+  let empty_snap : hud_snapshot =
+    {
+      encryption_policy = Security.Require_encrypted;
+      listen_port = 60006;
+      torrents = [];
+      selected_id = None;
+      selected_pieces = [||];
+      down_rate_kbps = 0.0;
+      up_rate_kbps = 0.0;
+      peers = [];
+      logs = [ "[ui] Connecting to torrentd..." ];
+    }
+  in
+  let last_snap = ref empty_snap in
   let enqueue_cmd c =
     Mutex.lock ipc_mu;
     Queue.add c cmd_queue;
