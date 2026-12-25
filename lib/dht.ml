@@ -137,7 +137,22 @@ let make_token ~secret ~sender_ip =
   let raw = Digestif.SHA1.(digest_string (secret ^ ":" ^ sender_ip) |> to_raw_string) in
   String.sub raw 0 8
 
+let dht_ip_window : (string, float * int) Hashtbl.t = Hashtbl.create 256
+
+let allow_dht_query sender_ip =
+  let now = Unix.gettimeofday () in
+  if Hashtbl.length dht_ip_window > 4096 then Hashtbl.clear dht_ip_window;
+  match Hashtbl.find_opt dht_ip_window sender_ip with
+  | Some (t0, cnt) when now -. t0 < 1.0 ->
+      if cnt >= 12 then false
+      else (Hashtbl.replace dht_ip_window sender_ip (t0, cnt + 1); true)
+  | _ ->
+      Hashtbl.replace dht_ip_window sender_ip (now, 1);
+      true
+
 let handle_incoming_packet ~table ~secret ~peers_for_hash ~on_announce ~sender_ip ~sender_port raw =
+  if not (allow_dht_query sender_ip) then None
+  else
   match Bencode.parse_bounded ~max_depth:8 ~max_bytes:65536 raw with
   | Ok (Bencode.Dict kvs) -> (
       match (List.assoc_opt "y" kvs, List.assoc_opt "t" kvs, List.assoc_opt "q" kvs, List.assoc_opt "a" kvs) with
@@ -194,7 +209,7 @@ let default_bootstrap =
     ("router.aelitis.com", 6881);
   ]
 
-let random_id () = String.init 20 (fun _ -> Char.chr (Random.int 256))
+let random_id () = Mirage_crypto_rng.generate 20
 
 let send_udp_krpc ~net ~clock (host, port) pkt =
   try
@@ -202,7 +217,7 @@ let send_udp_krpc ~net ~clock (host, port) pkt =
         Eio.Switch.run @@ fun sw ->
         let addrs = Eio.Net.getaddrinfo_datagram ~service:(string_of_int port) net host in
         match List.find_opt (function `Udp _ -> true | _ -> false) addrs with
-        | Some (`Udp (ip, _) as dst) ->
+        | Some (`Udp (ip, dport) as dst) ->
             let bind_addr =
               Eio.Net.Ipaddr.fold
                 ~v4:(fun _ -> `Udp (Eio.Net.Ipaddr.V4.any, 0))
@@ -212,17 +227,24 @@ let send_udp_krpc ~net ~clock (host, port) pkt =
             let sock = Eio.Net.datagram_socket ~sw net bind_addr in
             Eio.Net.send sock ~dst [ Cstruct.of_string pkt ];
             let buf = Cstruct.create 4096 in
-            let _sender, len = Eio.Net.recv sock buf in
-            Some (Cstruct.to_string ~off:0 ~len buf)
+            let sender, len = Eio.Net.recv sock buf in
+            (match sender with
+            | `Udp (sip, sport) when sip = ip && sport = dport ->
+                Some (Cstruct.to_string ~off:0 ~len buf)
+            | _ -> None)
         | _ -> None)
   with _ -> None
 
 let query_udp_node ~net ~clock ~self_id ~info_hash (host, port) =
-  let tx_id = String.init 2 (fun _ -> Char.chr (Random.int 256)) in
+  let tx_id = Mirage_crypto_rng.generate 2 in
   let pkt = build_get_peers_query ~tx_id ~node_id:self_id ~info_hash in
   match send_udp_krpc ~net ~clock (host, port) pkt with
   | None -> (Invalid ("UDP timeout: " ^ host), None)
-  | Some raw -> parse_krpc_reply_with_token raw
+  | Some raw -> (
+      match Bencode.parse_bounded ~max_depth:8 ~max_bytes:65536 raw with
+      | Ok (Bencode.Dict kvs) when List.assoc_opt "t" kvs = Some (Bencode.Bytes tx_id) ->
+          parse_krpc_reply_with_token raw
+      | _ -> (Invalid "KRPC tx_id mismatch", None))
 
 let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ?announce_port ~info_hash_raw ~log () =
   let self_id = random_id () in
@@ -287,7 +309,7 @@ let find_peers ~net ~clock ?(bootstrap = default_bootstrap) ?announce_port ~info
       in
       Eio.Fiber.List.iter
         (fun (n, token) ->
-          let tx_id = String.init 2 (fun _ -> Char.chr (Random.int 256)) in
+          let tx_id = Mirage_crypto_rng.generate 2 in
           let apkt = build_announce_peer_query ~tx_id ~node_id:self_id ~info_hash:info_hash_raw ~port ~token in
           ignore (send_udp_krpc ~net ~clock (n.ip, n.port) apkt))
         closest_tokens;

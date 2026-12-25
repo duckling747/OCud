@@ -12,6 +12,7 @@
   angstrom
   faraday
   mirage-crypto
+  mirage-crypto-rng
   digestif
   cstruct
   raylib))

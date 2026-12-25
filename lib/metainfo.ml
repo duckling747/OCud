@@ -18,16 +18,38 @@ type t = {
 
 let find_key k = function Bencode.Dict kvs -> List.assoc_opt k kvs | _ -> None
 
-let sanitize_segment s =
-  let no_nul = String.map (fun c -> if c = '\x00' then '_' else c) (String.trim s) in
-  let parts = String.split_on_char '\\' no_nul in
-  let last = match List.rev parts with h :: _ -> h | [] -> "" in
-  let base = Filename.basename last in
-  if base = "" || base = "." || base = ".." then "unnamed" else base
+let is_win_reserved s =
+  let base = match String.index_opt s '.' with Some i -> String.sub s 0 i | None -> s in
+  match String.uppercase_ascii base with
 
-let sanitize_rel_path root_name parts =
-  let clean_parts = List.map sanitize_segment parts in
-  String.concat "/" (sanitize_segment root_name :: clean_parts)
+  | "CON" | "PRN" | "AUX" | "NUL"
+  | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+  | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9" -> true
+  | _ -> false
+
+let validate_segment s =
+  let trimmed = String.trim s in
+  if trimmed = "" || trimmed = "." || trimmed = ".." then Error "Unsafe path segment (. or ..)"
+  else if String.exists (fun c -> c = '\x00' || c = '/' || c = '\\' || Char.code c < 32) trimmed then
+    Error "Invalid control or separator character in path"
+  else if is_win_reserved trimmed then Error "Windows reserved device name in path"
+  else Ok trimmed
+
+let sanitize_segment s =
+  match validate_segment s with Ok v -> v | Error _ -> "unnamed"
+
+let validate_rel_path root_name parts =
+  match validate_segment root_name with
+  | Error e -> Error e
+  | Ok clean_root ->
+      let rec check acc = function
+        | [] -> Ok (String.concat "/" (clean_root :: List.rev acc))
+        | p :: rest -> (
+            match validate_segment p with
+            | Error e -> Error e
+            | Ok cp -> check (cp :: acc) rest)
+      in
+      check [] parts
 
 let extract_raw_info_slice raw =
   let len = String.length raw in
@@ -132,9 +154,14 @@ let parse_torrent raw =
                               if flen < 0L then (bad_len := true; None)
                               else
                                 let segs = List.filter_map (function Bencode.Bytes s -> Some s | _ -> None) path_elems in
-                                let entry = { rel_path = sanitize_rel_path name segs; length = flen; offset = !acc_off } in
-                                acc_off := Int64.add !acc_off flen;
-                                Some entry
+                                if List.length segs <> List.length path_elems || segs = [] then (bad_len := true; None)
+                                else
+                                  match validate_rel_path name segs with
+                                  | Error _ -> bad_len := true; None
+                                  | Ok rel_path ->
+                                      let entry = { rel_path; length = flen; offset = !acc_off } in
+                                      acc_off := Int64.add !acc_off flen;
+                                      Some entry
                           | _ -> None)
                         raw_files
                     in

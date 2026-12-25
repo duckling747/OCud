@@ -141,10 +141,17 @@ module Blocklist = struct
              "172.16.0.0/12";
              "192.168.0.0/16";
              "169.254.0.0/16";
+             "100.64.0.0/10";
+             "192.0.0.0/24";
+             "198.18.0.0/15";
+             "224.0.0.0/4";
+             "240.0.0.0/4";
              "0.0.0.0/8";
              "::1/128";
+             "::/128";
              "fc00::/7";
              "fe80::/10";
+             "ff00::/8";
            ])
     in
     bl
@@ -299,8 +306,10 @@ module Crypto = struct
     Big768.sub_inplace pm1 pe_one;
     pm1
 
+  let random_bytes n = Mirage_crypto_rng.generate n
+
   let generate_dh_keypair () =
-    let rnd_bytes = In_channel.with_open_bin "/dev/urandom" (fun ic -> really_input_string ic 20) in
+    let rnd_bytes = random_bytes 20 in
     let priv = Big768.of_be_bytes rnd_bytes in
     let pub = Big768.pow_mod pe_gen priv pe_prime in
     { priv; pub_bytes = Big768.to_be_bytes pub }

@@ -318,7 +318,7 @@ let negotiate_outbound ~policy ~info_hash_raw ~peer_id flow =
 let xor20 a b =
   String.init 20 (fun i -> Char.chr (Char.code a.[i] lxor Char.code b.[i]))
 
-let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
+let accept_mse_inbound_multi ?(rc4_only = false) ~info_hashes ~peer_id ~send_raw br =
   try
     let kp = Security.Crypto.generate_dh_keypair () in
     let remote_pub = Eio.Buf_read.take 96 br in
@@ -364,9 +364,10 @@ let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
           let ia_len = Cstruct.BE.get_uint16 cs 14 in
           if pad_c_len > 0 then ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take pad_c_len br));
           let ia = if ia_len > 0 then Security.Crypto.decrypt cp (Eio.Buf_read.take ia_len br) else "" in
+          let use_rc4 = Int32.logand crypto_provide 2l <> 0l in
           if Int32.logand crypto_provide 3l = 0l then Error "Peer offered unsupported crypto_provide"
+          else if rc4_only && not use_rc4 then Error "Peer offered header-only MSE; rejected under Require_encrypted"
           else
-            let use_rc4 = Int32.logand crypto_provide 2l <> 0l in
             let chosen = if use_rc4 then 2l else 1l in
             let sel_hdr = Cstruct.create 14 in
             Cstruct.BE.set_uint64 sel_hdr 0 0L;
@@ -390,8 +391,8 @@ let accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br =
                   Ok (info_hash_raw, { send_raw; br; cipher = None }, remote_id, "MSE-HDR")))
   with exn -> Error ("Inbound MSE err: " ^ Printexc.to_string exn)
 
-let accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br =
-  match accept_mse_inbound_multi ~info_hashes:[ info_hash_raw ] ~peer_id ~send_raw br with
+let accept_mse_inbound ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
+  match accept_mse_inbound_multi ~rc4_only ~info_hashes:[ info_hash_raw ] ~peer_id ~send_raw br with
   | Ok (_ih, ch, remote_id, cipher) -> Ok (ch, remote_id, cipher)
   | Error e -> Error e
 
@@ -413,7 +414,7 @@ let accept_inbound_on_br ~policy ~info_hash_raw ~peer_id ~send_raw br =
         | Ok remote_id ->
             send_raw (build_handshake ~info_hash_raw ~peer_id);
             Ok ({ send_raw; br; cipher = None }, remote_id, "TCP/BEP3"))
-  else accept_mse_inbound ~info_hash_raw ~peer_id ~send_raw br
+  else accept_mse_inbound ~rc4_only:(policy = Security.Require_encrypted) ~info_hash_raw ~peer_id ~send_raw br
 
 let accept_inbound_multi ~policy ~info_hashes ~peer_id flow =
   let send_raw s = Eio.Flow.copy_string s flow in
@@ -440,7 +441,7 @@ let accept_inbound_multi ~policy ~info_hashes ~peer_id flow =
               | Error _ -> try_plain rest)
         in
         try_plain info_hashes
-  else accept_mse_inbound_multi ~info_hashes ~peer_id ~send_raw br
+  else accept_mse_inbound_multi ~rc4_only:(policy = Security.Require_encrypted) ~info_hashes ~peer_id ~send_raw br
 
 let accept_inbound ~policy ~info_hash_raw ~peer_id flow =
   let send_raw s = Eio.Flow.copy_string s flow in

@@ -73,7 +73,10 @@ let write_verified_piece ~download_dir ?files ~file_name ~piece_length ~piece_in
 let read_piece ~download_dir ?files ~file_name ~piece_length ~piece_index ~byte_length () =
   try
     let slices = compute_slices ~files ~file_name ~piece_length ~piece_index ~byte_length in
-    let out = Bytes.make byte_length '\x00' in
+    if List.exists (fun (rel_path, _, _, _) -> has_symlink_component download_dir rel_path) slices then
+      Error "Security block: symlink detected in storage read path"
+    else begin
+      let out = Bytes.make byte_length '\x00' in
     List.iter
       (fun (rel_path, file_off, data_off, len) ->
         let target = open_rel_path download_dir rel_path in
@@ -83,7 +86,8 @@ let read_piece ~download_dir ?files ~file_name ~piece_length ~piece_index ~byte_
             Eio.File.pread_exact file ~file_offset [ buf ]);
         Bytes.blit_string (Cstruct.to_string buf) 0 out data_off len)
       slices;
-    Ok (Bytes.unsafe_to_string out)
+      Ok (Bytes.unsafe_to_string out)
+    end
   with exn -> Error ("Storage read err: " ^ Printexc.to_string exn)
 
 let write_verified_piece_v2 ~download_dir ?(files = []) ~file_name ~piece_length ~piece_index ~expected_sha256_raw ~data () =
