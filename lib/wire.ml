@@ -234,9 +234,7 @@ let read_msg ch =
 let try_mse_handshake ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
   try
     let kp = Security.Crypto.generate_dh_keypair () in
-    let pad_a_len = 16 + Random.int 48 in
-    let pad_a = String.init pad_a_len (fun _ -> Char.chr (Random.int 256)) in
-    send_raw (Security.Crypto.public_key_bytes kp ^ pad_a);
+    send_raw (Security.Crypto.public_key_bytes kp);
     Eio.Buf_read.ensure br 20;
     let head20 = Cstruct.to_string (Cstruct.sub (Eio.Buf_read.peek br) 0 20) in
     if String.equal head20 proto_header then
@@ -249,11 +247,11 @@ let try_mse_handshake ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
         let req1 = sha1_raw ("req1" ^ s) in
         let req2_xor_3 = xor20 (sha1_raw ("req2" ^ info_hash_raw)) (sha1_raw ("req3" ^ s)) in
         let cp = Security.Crypto.derive_ciphers ~role:Initiator ~shared_secret:s ~info_hash_raw in
-        (* Encrypted VC (8 zero bytes) + crypto_provide (3 = RC4 | Header) + len(padC)=0 + len(IA)=68 + ENCRYPT(IA) *)
+        (* Universal libtorrent & Transmission MSE Step 3: crypto_provide=3, len(padC)=0, len(IA)=68 + ENCRYPT(IA) *)
         let our_hs = build_handshake ~info_hash_raw ~peer_id in
         let enc_hdr = Cstruct.create 16 in
         Cstruct.BE.set_uint64 enc_hdr 0 0L;
-        Cstruct.BE.set_uint32 enc_hdr 8 (if rc4_only then 2l else 3l);
+        Cstruct.BE.set_uint32 enc_hdr 8 3l;
         Cstruct.BE.set_uint16 enc_hdr 12 0;
         Cstruct.BE.set_uint16 enc_hdr 14 (String.length our_hs);
         let enc_payload = Security.Crypto.encrypt cp (Cstruct.to_string enc_hdr ^ our_hs) in
@@ -282,9 +280,10 @@ let try_mse_handshake ?(rc4_only = false) ~info_hash_raw ~peer_id ~send_raw br =
             let crypto_select = Cstruct.BE.get_uint32 cs 0 in
             let pad_d_len = Cstruct.BE.get_uint16 cs 4 in
             if pad_d_len > 0 then ignore (Security.Crypto.decrypt cp (Eio.Buf_read.take pad_d_len br));
+            let use_rc4 = Int32.logand crypto_select 2l <> 0l in
             if Int32.logand crypto_select 3l = 0l then Error "Peer selected unsupported MSE crypto mode"
+            else if rc4_only && not use_rc4 then Error "Peer selected header-only MSE; rejected under Require_encrypted"
             else
-              let use_rc4 = Int32.logand crypto_select 2l <> 0l in
               let raw_rx = Eio.Buf_read.take 68 br in
               let rx_hs = if use_rc4 then Security.Crypto.decrypt cp raw_rx else raw_rx in
               match parse_handshake ~expected_info_hash:info_hash_raw rx_hs with

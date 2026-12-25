@@ -131,7 +131,7 @@ module Engine = struct
     in
     let try_utp race_sw =
       try
-        Eio.Time.sleep clock 0.05;
+        Eio.Time.sleep clock 0.35;
         match Utp.connect ~sw ~net ~clock ~host ~port:port_num with
         | Ok flow ->
             if !winner = None then begin
@@ -224,7 +224,7 @@ module Engine = struct
                     s.mse_diag_logged <- s.mse_diag_logged + 1;
                     push_log t (Printf.sprintf "#%d MSE drop %s: %s" s.id addr e)
                   end;
-                  update_peer s addr (fun p -> { p with client = "sec-drop: " ^ e })
+                  s.peers <- List.filter (fun p -> p.addr <> addr || p.rtt_ms > 0) s.peers
               | Ok (ch, remote_id, cipher_label) ->
                   if String.equal remote_id t.peer_id then failwith "Self-connection ignored";
                   let client_name = Wire.decode_client_name remote_id in
@@ -407,7 +407,7 @@ module Engine = struct
               s.diag_logged <- s.diag_logged + 1;
               push_log t (Printf.sprintf "#%d Peer %s failed: %s" s.id addr msg)
             end;
-            update_peer s addr (fun p -> if p.down_kbps = 0.0 then { p with client = "err: " ^ msg } else p))
+            s.peers <- List.filter (fun p -> p.addr <> addr || p.rtt_ms > 0 || p.down_kbps > 0.0) s.peers)
 
   and add_discovered_peers ~sw ~net ~clock t s ~client ~cipher addrs =
     let is_ipv6 ep = String.length ep > 0 && ep.[0] = '[' in
@@ -473,7 +473,10 @@ module Engine = struct
     Eio.Fiber.fork ~sw (fun () ->
         try
           let raw = Eio.Path.load torrent_path in
-        let path_str = snd torrent_path in
+        let base_tor = Filename.basename (snd torrent_path) in
+        let persisted_path = Eio.Path.(t.download_dir / base_tor) in
+        (try Eio.Path.save ~create:(`Or_truncate 0o644) persisted_path raw with _ -> ());
+        let path_str = snd persisted_path in
         if not (List.mem path_str t.session_paths) then begin
           t.session_paths <- t.session_paths @ [ path_str ];
           Resume.save_session_torrents ~download_dir:t.download_dir ~torrent_paths:t.session_paths
@@ -536,7 +539,8 @@ module Engine = struct
                 let live_cnt = List.length (List.filter (fun p -> p.rtt_ms > 0) s.peers) in
                 if incomplete && live_cnt = 0 && t.encryption_policy = Security.Require_encrypted && Hashtbl.length s.active_workers = 0 then
                   s.status_msg <- "STRICT MSE: NO ENCRYPTED SEEDERS (TRY PREFER)";
-                if incomplete && (Hashtbl.length s.active_workers < 8 || live_cnt < 2 || s.down_rate_kbps < 5.0) && not s.paused then begin
+                if incomplete && Hashtbl.length s.active_workers = 0 && live_cnt = 0 then Hashtbl.clear s.tried_addrs;
+                if incomplete && (Hashtbl.length s.active_workers < 8 || live_cnt < 2) && not s.paused then begin
                   Eio.Fiber.List.iter
                     (fun url ->
                       let res =

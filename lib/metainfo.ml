@@ -29,6 +29,70 @@ let sanitize_rel_path root_name parts =
   let clean_parts = List.map sanitize_segment parts in
   String.concat "/" (sanitize_segment root_name :: clean_parts)
 
+let extract_raw_info_slice raw =
+  let len = String.length raw in
+  let rec skip_val pos =
+    if pos >= len then None
+    else
+      match raw.[pos] with
+      | 'i' ->
+          let rec find_e p = if p >= len then None else if raw.[p] = 'e' then Some (p + 1) else find_e (p + 1) in
+          find_e (pos + 1)
+
+      | 'l' | 'd' ->
+          let rec loop p =
+            if p >= len then None
+            else if raw.[p] = 'e' then Some (p + 1)
+            else
+              match skip_val p with
+              | None -> None
+              | Some next_p -> loop next_p
+          in
+          loop (pos + 1)
+      | '0' .. '9' ->
+          let rec read_len p acc =
+            if p >= len then None
+            else
+              match raw.[p] with
+              | '0' .. '9' -> read_len (p + 1) ((acc * 10) + (Char.code raw.[p] - 48))
+              | ':' ->
+                  let end_p = p + 1 + acc in
+                  if end_p > len then None else Some end_p
+              | _ -> None
+          in
+          read_len pos 0
+      | _ -> None
+  in
+  if len < 2 || raw.[0] <> 'd' then None
+  else
+    let rec scan_top p =
+      if p >= len || raw.[p] = 'e' then None
+      else
+        match raw.[p] with
+        | '0' .. '9' ->
+            let rec read_klen i acc =
+              if i >= len then None
+              else
+                match raw.[i] with
+                | '0' .. '9' -> read_klen (i + 1) ((acc * 10) + (Char.code raw.[i] - 48))
+                | ':' ->
+                    let kstart = i + 1 in
+                    let vstart = kstart + acc in
+                    if vstart > len then None
+                    else
+                      let key = String.sub raw kstart acc in
+                      (match skip_val vstart with
+                      | None -> None
+                      | Some vend ->
+                          if String.equal key "info" then Some (String.sub raw vstart (vend - vstart))
+                          else scan_top vend)
+                | _ -> None
+            in
+            read_klen p 0
+        | _ -> None
+    in
+    scan_top 1
+
 let parse_torrent raw =
   match Bencode.parse_bounded ~max_depth:16 ~max_bytes:(10 * 1024 * 1024) raw with
   | Error e -> Error ("Bencode error: " ^ e)
@@ -36,7 +100,8 @@ let parse_torrent raw =
       match find_key "info" root with
       | None -> Error "Missing 'info' dictionary"
       | Some info_dict -> (
-          let sha1 = Digestif.SHA1.digest_string (Bencode.encode info_dict) in
+          let raw_info = Option.value ~default:(Bencode.encode info_dict) (extract_raw_info_slice raw) in
+          let sha1 = Digestif.SHA1.digest_string raw_info in
           let info_hash_raw = Digestif.SHA1.to_raw_string sha1 in
           let info_hash_hex = Digestif.SHA1.to_hex sha1 in
           let name = match find_key "name" info_dict with Some (Bencode.Bytes n) -> sanitize_segment n | _ -> "unnamed-swarm" in

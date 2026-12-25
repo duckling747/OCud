@@ -242,9 +242,7 @@ let parse_tracker_response body =
       match List.assoc_opt "failure reason" kvs with
       | Some (Bencode.Bytes msg) -> Error ("Tracker failure: " ^ msg)
       | _ ->
-          let v4 = match List.assoc_opt "peers" kvs with Some (Bencode.Bytes b) -> parse_compact_v4 b | _ -> [] in
-          let v6 = match List.assoc_opt "peers6" kvs with Some (Bencode.Bytes b) -> parse_compact_v6 b | _ -> [] in
-          Ok (v4 @ v6))
+          Ok (extract_peers_from_dict kvs))
   | Ok _ -> Error "Tracker response not a dictionary"
 
 let resolve_v4_v6_ips host =

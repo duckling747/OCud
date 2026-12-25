@@ -2029,7 +2029,7 @@ let test_tx_mse_strict_rc4_crypto_provide_flag () =
     Eio.Time.sleep env#clock 0.05;
     !seen
   in
-  Alcotest.(check int32) "Require_encrypted advertises crypto_provide=2 (RC4-only)" 2l (capture_crypto_provide Require_encrypted);
+  Alcotest.(check int32) "Require_encrypted advertises crypto_provide=3 (RC4 + MSE header)" 3l (capture_crypto_provide Require_encrypted);
   Alcotest.(check int32) "Prefer_encrypted advertises crypto_provide=3 (RC4 + MSE header)" 3l (capture_crypto_provide Prefer_encrypted)
 
 
