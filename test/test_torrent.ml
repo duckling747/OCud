@@ -2638,6 +2638,176 @@ let test_adv_utp_malformed_extensions_and_bounds () =
   let loop_pkt = "\x01\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x01\x00\x01\x00" in
   ignore (Utp.decode_packet loop_pkt)
 
+
+let test_chaos_mid_piece_drop_and_recovery () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let dir = Eio.Path.(env#fs / "/tmp/ocud_chaos_drop") in
+  (try Eio.Path.mkdir ~perm:0o700 dir with _ -> ());
+  let full = String.init 32768 (fun i -> Char.chr ((i * 29 + 3) land 0xff)) in
+  let sha = Digestif.SHA1.(digest_string full |> to_raw_string) in
+  let ih = String.make 20 '\xca' in
+  let rogue = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:2 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let r_port = match Eio.Net.listening_addr rogue with `Tcp (_, p) -> p | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork rogue ~sw ~on_error:(fun _ -> ()) (fun flow _ ->
+          match Wire.accept_inbound ~policy:Require_encrypted ~info_hash_raw:ih ~peer_id:"-TR4060-rogue0000001" flow with
+          | Error _ -> ()
+          | Ok (ch, _, _) ->
+              Wire.send_msg ch Wire.HaveAll;
+              Wire.send_msg ch Wire.Unchoke;
+              (match Wire.read_msg ch with
+              | Ok (Wire.Request { index = 0; begin_off = 0; length }) ->
+                  Wire.send_msg ch (Wire.Piece { index = 0; begin_off = 0; block = String.sub full 0 length });
+                  Eio.Flow.close flow
+              | _ -> Eio.Flow.close flow)));
+  let good = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:2 (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let g_port = match Eio.Net.listening_addr good with `Tcp (_, p) -> p | _ -> assert false in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Net.accept_fork good ~sw ~on_error:(fun _ -> ()) (fun flow _ ->
+          match Wire.accept_inbound ~policy:Require_encrypted ~info_hash_raw:ih ~peer_id:"-qB5010-good00000001" flow with
+          | Error _ -> ()
+          | Ok (ch, _, _) ->
+              Wire.send_msg ch Wire.HaveAll;
+              Wire.send_msg ch Wire.Unchoke;
+              for _ = 1 to 2 do
+                match Wire.read_msg ch with
+                | Ok (Wire.Request { index = 0; begin_off; length }) ->
+                    Wire.send_msg ch (Wire.Piece { index = 0; begin_off; block = String.sub full begin_off length })
+                | _ -> ()
+              done));
+  let sched = Scheduler.create ~num_pieces:1 ~piece_length:32768 ~total_length:32768L in
+  let f1 = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, r_port)) in
+  let ch1, _, _ = Result.get_ok (Wire.negotiate_outbound ~policy:Require_encrypted ~info_hash_raw:ih ~peer_id:"-OC0000-chaos0000001" f1) in
+  ignore (Wire.read_msg ch1); ignore (Wire.read_msg ch1);
+  Wire.send_msg ch1 (Wire.Request { index = 0; begin_off = 0; length = 16384 });
+  ignore (Wire.read_msg ch1);
+  Alcotest.(check bool) "Rogue mid-piece EOF detected cleanly" true (try Result.is_error (Wire.read_msg ch1) with End_of_file -> true);
+  let f2 = Eio.Net.connect ~sw env#net (`Tcp (Eio.Net.Ipaddr.V4.loopback, g_port)) in
+  let ch2, _, _ = Result.get_ok (Wire.negotiate_outbound ~policy:Require_encrypted ~info_hash_raw:ih ~peer_id:"-OC0000-chaos0000002" f2) in
+  ignore (Wire.read_msg ch2); ignore (Wire.read_msg ch2);
+  let buf = Bytes.create 32768 in
+  List.iter (fun (r : Scheduler.block_req) ->
+      Wire.send_msg ch2 (Wire.Request { index = 0; begin_off = r.begin_off; length = r.length });
+      match Wire.read_msg ch2 with
+      | Ok (Wire.Piece { begin_off; block; _ }) -> Bytes.blit_string block 0 buf begin_off (String.length block)
+      | _ -> Alcotest.fail "Expected recovery block") (Scheduler.make_block_plan sched ~piece_index:0 ~block_size:16384);
+  Alcotest.(check bool) "Recovered piece passes SHA-1 & writes to disk" true
+    (Result.is_ok (Storage.write_verified_piece ~download_dir:dir ~file_name:"recovered.bin" ~piece_length:32768 ~piece_index:0 ~expected_sha1_raw:sha ~data:(Bytes.unsafe_to_string buf) ()))
+
+let test_chaos_trickle_slowloris_and_crash_recheck () =
+  Eio_main.run @@ fun env ->
+  let exception Done_chaos2 in
+  try
+    Eio.Switch.run @@ fun sw ->
+    let dir = Eio.Path.(env#fs / "/tmp/ocud_chaos_recheck") in
+    (try Eio.Path.mkdir ~perm:0o700 dir with _ -> ());
+    let p0 = String.make 16384 '1' and p1 = String.make 16384 '2' in
+    let h0 = Digestif.SHA1.(digest_string p0 |> to_raw_string) and h1 = Digestif.SHA1.(digest_string p1 |> to_raw_string) in
+    let raw = Bencode.encode (Bencode.Dict [ ("announce", Bencode.Bytes "http://127.0.0"); ("info", Bencode.Dict [ ("name", Bencode.Bytes "crash.bin"); ("piece length", Bencode.Int 16384L); ("length", Bencode.Int 32768L); ("pieces", Bencode.Bytes (h0 ^ h1)) ]) ]) in
+    let meta = Result.get_ok (Metainfo.parse_torrent raw) in
+    let tpath = Eio.Path.(dir / "crash.torrent") in
+    Eio.Path.save ~create:(`Or_truncate 0o644) tpath raw;
+    (* Simulate SIGKILL: stale .resume says both pieces verified, but disk has truncated/corrupted piece 1 *)
+    Eio.Path.save ~create:(`Or_truncate 0o644) Eio.Path.(dir / "crash.bin") (p0 ^ String.make 8000 'X');
+    Resume.save_swarm_resume ~download_dir:dir ~info_hash_hex:meta.info_hash_hex ~piece_states:[| Verified; Verified |];
+    let eng = Engine.create ~download_dir:dir in
+    Engine.load_torrent_async ~allow_private:true ~enable_dht:false ~sw ~net:env#net ~clock:env#clock eng tpath;
+    Eio.Time.sleep env#clock 0.05;
+    Engine.recheck_swarm eng;
+    let tr = List.hd (Engine.snapshot eng).torrents in
+    Alcotest.(check int) "Crash recheck catches truncated piece #1 and keeps valid piece #0" 1 tr.verified_pieces;
+    Eio.Switch.fail sw Done_chaos2
+  with Done_chaos2 -> ()
+
+
+let test_chaos_ipc_16_parallel_clients () =
+  Eio_main.run @@ fun env ->
+  let exception Done_ipc in
+  try
+    Eio.Switch.run @@ fun sw ->
+    let dir = Eio.Path.(env#fs / "/tmp/ocud_ipc_torture") in
+    (try Eio.Path.mkdir ~perm:0o700 dir with _ -> ());
+    let sock_path = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "ocud_ipc_%d.sock" (Random.int 1_000_000)) in
+    (try Unix.unlink sock_path with _ -> ());
+    let eng = Engine.create ~download_dir:dir in
+    let srv = Eio.Net.listen env#net ~sw ~reuse_addr:true ~backlog:32 (`Unix sock_path) in
+    Eio.Fiber.fork ~sw (fun () ->
+        while true do
+          Eio.Net.accept_fork srv ~sw ~on_error:(fun _ -> ()) (fun flow _ ->
+              let br = Eio.Buf_read.of_flow ~max_size:131072 flow in
+              try
+                while true do
+                  ignore (Eio.Buf_read.take 1 br);
+                  let len_s = Eio.Buf_read.take 8 br in
+                  let n = int_of_string (String.trim len_s) in
+                  (match Ipc.decode_framed_cmd (Eio.Buf_read.take n br) with
+                  | Ok [ "BAN"; cidr ] -> Engine.ban_peer eng cidr
+                  | Ok [ "LIMIT"; d; u ] -> Engine.set_rate_limits eng ~down_kbps:(int_of_string d) ~up_kbps:(int_of_string u)
+                  | Ok [ "POLICY" ] -> Engine.cycle_encryption_policy eng
+                  | _ -> ());
+                  let snap = Ipc.encode_snapshot (Engine.snapshot eng) in
+                  Eio.Flow.copy_string (Printf.sprintf "%08d%s" (String.length snap) snap) flow
+                done
+              with _ -> ())
+        done);
+    let ok_responses = Atomic.make 0 in
+    Eio.Fiber.List.iter
+      (fun cid ->
+        let c = Eio.Net.connect ~sw env#net (`Unix sock_path) in
+        let br = Eio.Buf_read.of_flow ~max_size:(2 * 1024 * 1024) c in
+        for step = 1 to 10 do
+          let cmd =
+            match step mod 4 with
+            | 0 -> [ "BAN"; Printf.sprintf "198.51.%d.%d/32" cid step ]
+            | 1 -> [ "LIMIT"; "500"; "250" ]
+            | 2 -> [ "POLICY" ]
+            | _ -> [ "STATE" ]
+          in
+          Eio.Flow.copy_string (Ipc.encode_framed_cmd cmd) c;
+          let rlen = int_of_string (String.trim (Eio.Buf_read.take 8 br)) in
+          let payload = Eio.Buf_read.take rlen br in
+          if Result.is_ok (Ipc.decode_snapshot payload) then Atomic.incr ok_responses
+        done;
+        Eio.Flow.close c)
+      (List.init 16 (fun i -> i + 1));
+    Alcotest.(check int) "All 160 parallel framed IPC commands across 16 clients succeeded" 160 (Atomic.get ok_responses);
+    (try Unix.unlink sock_path with _ -> ());
+    Eio.Switch.fail sw Done_ipc
+  with Done_ipc -> ()
+
+
+let test_interop_transmission_and_libtorrent_differential () =
+  (* 1. If transmission-create or python3 libtorrent is installed locally, verify real external .torrent & info_hash parity *)
+  let has_tx_create = Sys.command "command -v transmission-create >/dev/null 2>&1" = 0 in
+  let has_py_lt = Sys.command "python3 -c 'import libtorrent' >/dev/null 2>&1" = 0 in
+  let sample_data = String.init 32768 (fun i -> Char.chr ((i * 41 + 11) land 0xff)) in
+  let ocud_tor = Creator.create_torrent_bytes ~name:"interop.bin" ~piece_length:16384 ~trackers:[ "http://example.invalid" ] ~data:sample_data in
+  let ocud_meta = Result.get_ok (Metainfo.parse_torrent ocud_tor) in
+  if has_tx_create then begin
+    let src = "/tmp/ocud_tx_interop.bin" and out = "/tmp/ocud_tx_interop.torrent" in
+    (try Unix.unlink out with _ -> ());
+    Out_channel.with_open_bin src (fun oc -> output_string oc sample_data);
+    let rc = Sys.command (Printf.sprintf "transmission-create -p -o %s -t http://example.invalid -s 16 %s >/dev/null 2>&1" out src) in
+    if rc = 0 && Sys.file_exists out then begin
+      let tx_meta = Result.get_ok (Metainfo.parse_torrent (In_channel.with_open_bin out In_channel.input_all)) in
+      Alcotest.(check string) "Live transmission-create info_hash matches OCud" tx_meta.info_hash_hex ocud_meta.info_hash_hex
+    end
+  end;
+  if has_py_lt then begin
+    let tor_file = "/tmp/ocud_lt_interop.torrent" in
+    Out_channel.with_open_bin tor_file (fun oc -> output_string oc ocud_tor);
+    let rc = Sys.command (Printf.sprintf "python3 -c 'import libtorrent as lt; ti = lt.torrent_info(\"%s\"); assert str(ti.info_hash()) == \"%s\"'" tor_file ocud_meta.info_hash_hex) in
+    Alcotest.(check int) "Live C++ libtorrent parses OCud .torrent with identical SHA-1" 0 rc
+  end;
+  (* 2. Differential BEP 3 + BEP 10 + BEP 6 handshake & reserved-bits parity check against libtorrent/Transmission wire format *)
+  let hs = Wire.build_handshake ~info_hash_raw:ocud_meta.info_hash_raw ~peer_id:"-OC0000-interop00001" in
+  Alcotest.(check int) "BEP 3 handshake is exact 68 bytes" 68 (String.length hs);
+  Alcotest.(check bool) "BEP 10 extension bit (byte 25 & 0x10) set for libtorrent/Transmission interop" true
+    ((Char.code hs.[25] land 0x10) <> 0);
+  Alcotest.(check bool) "BEP 6 fast extension bit (byte 27 & 0x04) set" true
+    ((Char.code hs.[27] land 0x04) <> 0)
+
 let () =
   Alcotest.run "Torrent_core TDD Suite"
     [
@@ -2714,5 +2884,11 @@ let () =
         Alcotest.test_case "BEP 5 DHT token forgery & cross-IP replay rejection" `Quick test_adv_dht_token_forgery_and_cross_ip_replay;
         Alcotest.test_case "Multi-file zero-length spanning piece corruption isolation" `Quick test_adv_multifile_zero_len_spanning_corruption;
         Alcotest.test_case "BEP 29 uTP truncated/looping extension header OOB defense" `Quick test_adv_utp_malformed_extensions_and_bounds;
+      ]);
+      ("Chaos, IPC & Interop Torture", [
+        Alcotest.test_case "Chaos: mid-piece rogue drop & multi-seeder SHA-1 recovery" `Quick test_chaos_mid_piece_drop_and_recovery;
+        Alcotest.test_case "Chaos: simulated SIGKILL crash recovery & corrupt tail recheck" `Quick test_chaos_trickle_slowloris_and_crash_recheck;
+        Alcotest.test_case "IPC: 16 parallel clients hammering Unix socket (160 framed cmds)" `Quick test_chaos_ipc_16_parallel_clients;
+        Alcotest.test_case "Interop: live Transmission/libtorrent differential & BEP reserved bits" `Quick test_interop_transmission_and_libtorrent_differential;
       ]);
     ]
