@@ -50,10 +50,11 @@ let decode_client_name peer_id =
       | "DE" -> "Deluge"
       | "UT" -> "uTorrent"
       | "AZ" -> "Vuze"
+      | "OC" -> "OCud"
       | "ML" -> "torrent-ml"
       | _ -> code
     in
-    name ^ "/" ^ ver
+    if code = "OC" then name else name ^ "/" ^ ver
   else "legacy-peer"
 
 let parse_pex_payload payload =

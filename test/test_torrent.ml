@@ -81,13 +81,13 @@ let test_dht_xor_and_iterative_udp () =
 
 let test_wire_handshake_and_messages () =
   let hash = String.make 20 '\x42' in
-  let pid = "-ML0100-123456789012" in
+  let pid = "-OC0000-123456789012" in
   let hs = Wire.build_handshake ~info_hash_raw:hash ~peer_id:pid in
   Alcotest.(check int) "handshake is 68 bytes" 68 (String.length hs);
   (match Wire.parse_handshake ~expected_info_hash:hash hs with
   | Ok rx_pid ->
       Alcotest.(check string) "peer_id preserved" pid rx_pid;
-      Alcotest.(check string) "client fingerprint" "torrent-ml/0.1.0" (Wire.decode_client_name rx_pid)
+      Alcotest.(check string) "client fingerprint" "OCud" (Wire.decode_client_name rx_pid)
   | Error e -> Alcotest.fail e);
   let req = Wire.Request { index = 7; begin_off = 16384; length = 16384 } in
   let encoded = Wire.encode_msg req in
@@ -531,7 +531,7 @@ let test_e2e_inbound_mse_seeding () =
         let piece_data = String.init 16384 (fun i -> Char.chr ((i * 13 + 5) land 0xff)) in
         let sha1 = Digestif.SHA1.(digest_string piece_data |> to_raw_string) in
         let torrent_raw =
-          encode (Dict [ ("info", Dict [ ("name", Bytes "seed_test.bin"); ("piece length", Int 16384L); ("length", Int 16384L); ("pieces", Bytes sha1) ]) ])
+          encode (Dict [ ("announce", Bytes "http://127.0.0"); ("info", Dict [ ("name", Bytes "seed_test.bin"); ("piece length", Int 16384L); ("length", Int 16384L); ("pieces", Bytes sha1) ]) ])
         in
         let meta = Result.get_ok (Metainfo.parse_torrent torrent_raw) in
         let torrent_path = Eio.Path.(dir / "seed_test.torrent") in
@@ -552,17 +552,30 @@ let test_e2e_inbound_mse_seeding () =
         | Error e -> Alcotest.fail ("Leecher MSE connect failed: " ^ e)
         | Ok (ch, _rid, cipher) ->
             Alcotest.(check string) "inbound session encrypted with MSE-RC4" "MSE-RC4" cipher;
-            let bf = match Wire.read_msg ch with Ok (Wire.Bitfield b) -> b | _ -> Alcotest.fail "Expected seeder Bitfield" in
-            Alcotest.(check bool) "seeder advertises piece #0" true (Wire.bitfield_has_piece bf 0);
-            
-let () = match Wire.read_msg ch with Ok Wire.Unchoke -> () | _ -> Alcotest.fail "Expected seeder Unchoke" in
+            let got_bf = ref false and got_uc = ref false and got_ocud = ref false and got_piece = ref false in
             Wire.send_msg ch (Wire.Request { index = 0; begin_off = 0; length = 16384 });
-            (match Wire.read_msg ch with
-            | Ok (Wire.Piece { index = 0; begin_off = 0; block }) ->
-                Alcotest.(check string) "served encrypted piece matches byte-for-byte" piece_data block;
-                Eio.Flow.close client;
-                Eio.Switch.fail sw Done
-            | _ -> Alcotest.fail "Expected requested Piece block from seeder"))
+            while not !got_piece do
+              match Wire.read_msg ch with
+              | Ok (Wire.Bitfield b) ->
+                  Alcotest.(check bool) "seeder advertises piece #0" true (Wire.bitfield_has_piece b 0);
+                  got_bf := true
+              | Ok Wire.Unchoke -> got_uc := true
+              | Ok (Wire.Extended { ext_id = 0; payload }) ->
+                  got_ocud :=
+                    (match Bencode.parse_bounded ~max_depth:4 ~max_bytes:1024 payload with
+                    | Ok (Bencode.Dict kvs) -> List.assoc_opt "v" kvs = Some (Bencode.Bytes "OCud")
+                    | _ -> false)
+              | Ok (Wire.Piece { index = 0; begin_off = 0; block }) ->
+                  Alcotest.(check bool) "received Bitfield before Piece" true !got_bf;
+                  Alcotest.(check bool) "received Unchoke before Piece" true !got_uc;
+                  Alcotest.(check bool) "inbound BEP 10 handshake advertises OCud" true !got_ocud;
+                  Alcotest.(check string) "served encrypted piece matches byte-for-byte" piece_data block;
+                  got_piece := true
+              | Error e -> Alcotest.fail ("Inbound seeding stream error: " ^ e)
+              | Ok _ -> ()
+            done;
+            Eio.Flow.close client;
+            Eio.Switch.fail sw Done)
   with Done -> ()
 
 let test_bep6_fast_and_bep11_pex () =

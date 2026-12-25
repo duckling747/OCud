@@ -78,7 +78,7 @@ module Engine = struct
 
   let create ~download_dir =
     let rnd = Mirage_crypto_rng.generate 6 in
-    let peer_id = "-ML0100-" ^ String.concat "" (List.init 6 (fun i -> Printf.sprintf "%02x" (Char.code rnd.[i]))) in
+    let peer_id = "-OC0000-" ^ String.concat "" (List.init 6 (fun i -> Printf.sprintf "%02x" (Char.code rnd.[i]))) in
     let t = { download_dir; peer_id; next_id = 1; swarms = []; selected_id = None; blocklist = Security.Blocklist.empty; block_rules = []; session_paths = []; encryption_policy = Security.Require_encrypted; logs = []; tick = 0; dial_sem = Eio.Semaphore.make 48; dht_table = Dht.create_routing_table ~self_id:peer_id; dht_secret = Mirage_crypto_rng.generate 16; down_limiter = Limiter.create_bucket ~max_kbps:0; up_limiter = Limiter.create_bucket ~max_kbps:0; proxy = None; listen_port = 60006 } in
     (match Resume.load_security_state ~download_dir with
     | None -> ()
@@ -233,8 +233,6 @@ module Engine = struct
                   let connected_cnt = List.length (List.filter (fun p -> p.rtt_ms > 0) s.peers) in
                   if Array.for_all ((=) Missing) s.piece_states then
                     s.status_msg <- Printf.sprintf "CONNECTED (%d PEERS) - WAITING UNCHOKE" connected_cnt;
-                  let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]) ]) in
-                  Wire.send_msg ch (Wire.Extended { ext_id = 0; payload = ext_hs });
                   let has_any = Array.exists (fun st -> st = Verified) s.piece_states in
                   if has_any then Wire.send_msg ch (Wire.Bitfield (Wire.encode_bitfield s.piece_states))
                   else Wire.send_msg ch Wire.HaveNone;
@@ -883,9 +881,14 @@ module Engine = struct
                   List.iter (fun w -> Hashtbl.replace s.unchoked_uploaders w ()) winners;
                   if Hashtbl.mem s.unchoked_uploaders remote_addr then Wire.send_msg ch Wire.Unchoke
                   else Wire.send_msg ch Wire.Choke;
+                  let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]); ("v", Bencode.Bytes "OCud") ]) in
+                  Wire.send_msg ch (Wire.Extended { ext_id = 0; payload = ext_hs });
                   while not s.paused do
                     match Eio.Time.with_timeout_exn clock 20.0 (fun () -> Wire.read_msg ch) with
                     | Error _ -> failwith "inbound closed"
+                    | Ok (Wire.Extended { ext_id = 0; _ }) ->
+                        let ext_hs = Bencode.encode (Bencode.Dict [ ("m", Bencode.Dict [ ("ut_metadata", Bencode.Int 1L); ("ut_pex", Bencode.Int 2L) ]); ("v", Bencode.Bytes "OCud") ]) in
+                        Wire.send_msg ch (Wire.Extended { ext_id = 0; payload = ext_hs })
                     | Ok Wire.Interested ->
                         Hashtbl.replace s.unchoked_uploaders remote_addr ();
                         Wire.send_msg ch Wire.Unchoke
