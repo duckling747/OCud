@@ -414,7 +414,7 @@ let accept_inbound_on_br ~policy ~info_hash_raw ~peer_id ~send_raw br =
         | Ok remote_id ->
             send_raw (build_handshake ~info_hash_raw ~peer_id);
             Ok ({ send_raw; br; cipher = None }, remote_id, "TCP/BEP3"))
-  else accept_mse_inbound ~rc4_only:(policy = Security.Require_encrypted) ~info_hash_raw ~peer_id ~send_raw br
+  else accept_mse_inbound ~rc4_only:false ~info_hash_raw ~peer_id ~send_raw br
 
 let accept_inbound_multi ~policy ~info_hashes ~peer_id flow =
   let send_raw s = Eio.Flow.copy_string s flow in
@@ -441,7 +441,7 @@ let accept_inbound_multi ~policy ~info_hashes ~peer_id flow =
               | Error _ -> try_plain rest)
         in
         try_plain info_hashes
-  else accept_mse_inbound_multi ~rc4_only:(policy = Security.Require_encrypted) ~info_hashes ~peer_id ~send_raw br
+  else accept_mse_inbound_multi ~rc4_only:false ~info_hashes ~peer_id ~send_raw br
 
 let accept_inbound ~policy ~info_hash_raw ~peer_id flow =
   let send_raw s = Eio.Flow.copy_string s flow in

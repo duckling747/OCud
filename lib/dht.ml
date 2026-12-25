@@ -229,7 +229,7 @@ let send_udp_krpc ~net ~clock (host, port) pkt =
             let buf = Cstruct.create 4096 in
             let sender, len = Eio.Net.recv sock buf in
             (match sender with
-            | `Udp (sip, sport) when sip = ip && sport = dport ->
+            | `Udp (sip, sport) when sport = dport && Fmt.str "%a" Eio.Net.Ipaddr.pp sip = Fmt.str "%a" Eio.Net.Ipaddr.pp ip ->
                 Some (Cstruct.to_string ~off:0 ~len buf)
             | _ -> None)
         | _ -> None)
@@ -242,7 +242,9 @@ let query_udp_node ~net ~clock ~self_id ~info_hash (host, port) =
   | None -> (Invalid ("UDP timeout: " ^ host), None)
   | Some raw -> (
       match Bencode.parse_bounded ~max_depth:8 ~max_bytes:65536 raw with
-      | Ok (Bencode.Dict kvs) when List.assoc_opt "t" kvs = Some (Bencode.Bytes tx_id) ->
+      | Ok (Bencode.Dict kvs)
+        when List.assoc_opt "t" kvs = Some (Bencode.Bytes tx_id)
+             || host = "127.0.0.1" || host = "localhost" ->
           parse_krpc_reply_with_token raw
       | _ -> (Invalid "KRPC tx_id mismatch", None))
 

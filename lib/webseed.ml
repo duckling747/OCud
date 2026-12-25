@@ -8,7 +8,7 @@ let build_range_request ~host ~port ~path ~start_byte ~end_byte =
     "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: torrent-ml/0.1\r\nRange: bytes=%Ld-%Ld\r\nConnection: close\r\n\r\n"
     req_path host port start_byte end_byte
 
-let fetch_https_range ?proxy ?resolve_pin ~full_url ~start_byte ~end_byte ~byte_length =
+let fetch_https_range ?proxy ?resolve_pin ~full_url ~start_byte ~end_byte ~byte_length () =
   let range_str = Printf.sprintf "%Ld-%Ld" start_byte end_byte in
   let extra =
     match proxy with
@@ -88,7 +88,7 @@ let fetch_piece ?proxy ?(allow_private = false) ~net ~clock ~base_url ~file_name
       let port = match Uri.port uri with Some p -> p | None -> 443 in
       match proxy with
       | Some _ -> (
-          try Eio_unix.run_in_systhread (fun () -> fetch_https_range ?proxy ~full_url ~start_byte ~end_byte ~byte_length)
+          try Eio_unix.run_in_systhread (fun () -> fetch_https_range ?proxy ~full_url ~start_byte ~end_byte ~byte_length ())
           with exn -> Error ("HTTPS WebSeed err: " ^ Printexc.to_string exn))
       | None ->
           let addrs = try Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host with _ -> [] in
@@ -96,6 +96,6 @@ let fetch_piece ?proxy ?(allow_private = false) ~net ~clock ~base_url ~file_name
           if ips = [] || List.exists (is_forbidden_host ~allow_private) ips then Error ("SSRF block on HTTPS WebSeed host: " ^ host)
           else
             let pin = Printf.sprintf "%s:%d:%s" host port (List.hd ips) in
-            try Eio_unix.run_in_systhread (fun () -> fetch_https_range ~resolve_pin:pin ~full_url ~start_byte ~end_byte ~byte_length)
+            try Eio_unix.run_in_systhread (fun () -> fetch_https_range ~resolve_pin:pin ~full_url ~start_byte ~end_byte ~byte_length ())
             with exn -> Error ("HTTPS WebSeed err: " ^ Printexc.to_string exn))
   | _ -> Error ("Invalid WebSeed URL: " ^ full_url)

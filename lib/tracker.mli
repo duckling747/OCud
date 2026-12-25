@@ -4,13 +4,13 @@ val build_http_request : ?event:string -> host:string -> port:int -> path:string
 val parse_http_response : string -> (string list, string) result
 
 val announce_http :
-  ?allow_private:bool -> ?event:string ->
+  ?proxy:Socks5.proxy_config -> ?allow_private:bool -> ?event:string ->
   net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> url:string -> info_hash_raw:string -> peer_id:string -> left:int64 -> unit -> (string list, string) result
 
 val announce_udp :
-  ?event:string ->
+  ?proxy:Socks5.proxy_config -> ?allow_private:bool -> ?event:string ->
   net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> url:string -> info_hash_raw:string -> peer_id:string -> left:int64 -> unit -> (string list, string) result
 
-val announce_https : ?allow_private:bool -> ?event:string -> url:string -> info_hash_raw:string -> peer_id:string -> left:int64 -> unit -> (string list, string) result
+val announce_https : ?proxy:Socks5.proxy_config -> ?allow_private:bool -> ?event:string -> url:string -> info_hash_raw:string -> peer_id:string -> left:int64 -> unit -> (string list, string) result
 
 val parse_tracker_response : string -> (string list, string) result

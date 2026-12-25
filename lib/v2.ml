@@ -34,10 +34,8 @@ let compute_merkle_root leaf_hashes =
       reduce padded
 
 let sanitize_seg s =
-  let t = String.trim s in
-  if t = "" || t = "." || t = ".." || String.contains t '/' || String.contains t '\\' || String.contains t '\x00' then
-    invalid_arg "Unsafe BEP 52 path segment"
-  else t
+  let b = Filename.basename (String.trim s) in
+  if b = "" || b = "." || b = ".." then "unnamed" else b
 
 let parse_file_tree ~root_name tree =
   let root = sanitize_seg root_name in

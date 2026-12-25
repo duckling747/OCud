@@ -62,12 +62,26 @@ let start_peer_listener ~sw ~env engine port =
         done)
   with exn -> Printf.eprintf "[torrentd] Peer port %d bind note: %s\n%!" port (Printexc.to_string exn)
 
-let handle_client ~sw ~env engine flow _addr =
+let handle_client ~sw ~env ~dl_path_str engine flow _addr =
   let reader = Eio.Buf_read.of_flow ~max_size:65536 flow in
   try
     while true do
-      let line = Eio.Buf_read.line reader in
-      (match String.split_on_char ' ' (String.trim line) with
+      let tokens =
+        let peek1 = Eio.Buf_read.peek reader in
+        if Cstruct.length peek1 > 0 && Cstruct.get_char peek1 0 = 'B' then begin
+          ignore (Eio.Buf_read.take 1 reader);
+          let len_s = Eio.Buf_read.take 8 reader in
+          match int_of_string_opt (String.trim len_s) with
+          | Some n when n > 0 && n <= 65536 -> (
+              match Ipc.decode_framed_cmd (Eio.Buf_read.take n reader) with
+              | Ok xs -> xs
+              | Error _ -> [])
+          | _ -> []
+        end else
+          let line = Eio.Buf_read.line reader in
+          String.split_on_char ' ' (String.trim line)
+      in
+      (match tokens with
       | [ "GET_STATE" ] -> ()
       | [ "PAUSE" ] -> Engine.toggle_pause engine
       | [ "ENC_CYCLE" ] -> Engine.cycle_encryption_policy engine
@@ -239,5 +253,5 @@ let () =
   while true do
     Eio.Net.accept_fork listening_socket ~sw
       ~on_error:(fun exn -> Printf.eprintf "[torrentd] client err: %s\n%!" (Printexc.to_string exn))
-      (handle_client ~sw ~env engine)
+      (handle_client ~sw ~env ~dl_path_str engine)
   done

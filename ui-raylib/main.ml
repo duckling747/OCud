@@ -39,7 +39,12 @@ let connect_daemon () =
   fd
 
 let send_and_recv fd cmd : hud_snapshot =
-  let msg = cmd ^ "\n" in
+  let msg =
+    match String.split_on_char ' ' (String.trim cmd) with
+
+    | ("LOAD" | "MAGNET" | "DIR") as op :: rest -> Ipc.encode_framed_cmd [ op; String.concat " " rest ]
+    | parts -> Ipc.encode_framed_cmd parts
+  in
   ignore (Unix.write_substring fd msg 0 (String.length msg));
   let hdr = Bytes.create 8 in
   let rec read_exact buf off len =

@@ -17,3 +17,6 @@ type t = {
 }
 
 val parse_torrent : string -> (t, string) result
+
+val validate_segment : string -> (string, string) result
+val validate_rel_path : string -> string list -> (string, string) result

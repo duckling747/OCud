@@ -137,3 +137,15 @@ let decode_snapshot raw =
       let listen_port = match List.assoc_opt "listen_port" kvs with Some (Bencode.Int p) -> Int64.to_int p | _ -> 60006 in
       Ok { Types.encryption_policy; listen_port; torrents; selected_id; selected_pieces; down_rate_kbps; up_rate_kbps; peers; logs }
   | Ok _ -> Error "IPC root must be dictionary"
+
+let encode_framed_cmd args =
+  let payload = Bencode.encode (Bencode.List (List.map (fun s -> Bencode.Bytes s) args)) in
+  Printf.sprintf "B%08d%s" (String.length payload) payload
+
+let decode_framed_cmd payload =
+  match Bencode.parse_bounded ~max_depth:4 ~max_bytes:65536 payload with
+  | Ok (Bencode.List xs) ->
+      let strs = List.filter_map (function Bencode.Bytes s -> Some s | _ -> None) xs in
+      if List.length strs = List.length xs && strs <> [] then Ok strs
+      else Error "Invalid IPC command args"
+  | _ -> Error "Malformed IPC Bencode command"

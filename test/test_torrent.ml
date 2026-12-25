@@ -1,3 +1,4 @@
+let () = Mirage_crypto_rng_unix.use_default ()
 open Torrent_core
 
 let test_bencode_roundtrip () =

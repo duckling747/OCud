@@ -224,7 +224,7 @@ module Engine = struct
                     s.mse_diag_logged <- s.mse_diag_logged + 1;
                     push_log t (Printf.sprintf "#%d MSE drop %s: %s" s.id addr e)
                   end;
-                  s.peers <- List.filter (fun p -> p.addr <> addr || p.rtt_ms > 0) s.peers
+                  update_peer s addr (fun p -> { p with client = "sec-drop: " ^ e })
               | Ok (ch, remote_id, cipher_label) ->
                   if String.equal remote_id t.peer_id then failwith "Self-connection ignored";
                   let client_name = Wire.decode_client_name remote_id in
@@ -407,7 +407,7 @@ module Engine = struct
               s.diag_logged <- s.diag_logged + 1;
               push_log t (Printf.sprintf "#%d Peer %s failed: %s" s.id addr msg)
             end;
-            s.peers <- List.filter (fun p -> p.addr <> addr || p.rtt_ms > 0 || p.down_kbps > 0.0) s.peers)
+            update_peer s addr (fun p -> if p.down_kbps = 0.0 then { p with client = "err: " ^ msg } else p))
 
   and add_discovered_peers ~sw ~net ~clock t s ~client ~cipher addrs =
     let is_ipv6 ep = String.length ep > 0 && ep.[0] = '[' in
